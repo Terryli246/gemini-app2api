@@ -20,7 +20,7 @@ const parse = (body, name, args = { value: 'fixture' }) => {
 };
 class Sink extends EventEmitter {
   chunks = []; destroyed = false; writableEnded = false;
-  writeHead(status, headers) { this.status = status; this.headers = headers; }
+  writeHead(status, headers) { this.status = status; this.headers = headers; this.headersSent = true; }
   write(chunk) { this.chunks.push(String(chunk)); return true; }
   end(chunk) { if (chunk) this.write(chunk); this.writableEnded = true; }
   text() { return this.chunks.join(''); }
@@ -102,15 +102,16 @@ const annotated = normalize({ tools: [ns('alpha', [{ ...fn(), parameters: { ...f
 assert.equal(annotated.tools[0].function.parameters.title, undefined);
 assert.equal(normalize({ tools: [ns('n'.repeat(64), [fn('f'.repeat(64))])] }).tools.length, 1);
 reject({ tools: [ns('n'.repeat(65))] }, 'INVALID_TOOL_DECLARATION');
-// Guard the deliberate Chat usable-partial termination and exact 2048-byte gate.
+// Guard the Chat failure terminal and exact 2048-byte gate.
 const chatSink = new Sink(), chatDelivery = createResponseDelivery(chatSink, { stream: true, route: 'chat', model: 'gemini-argon' });
 await chatDelivery.accept({ content: 'x'.repeat(2047) });
 assert.equal(chatDelivery.publishedBytes, 0); assert.equal(chatDelivery.retryableShortfall, true);
 await chatDelivery.accept({ content: 'x' }); assert.equal(chatDelivery.publishedBytes, 2048);
 await chatDelivery.interrupt({ code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502 });
-assert.ok(chatSink.text().endsWith('data: [DONE]\n\n'));
+assert.doesNotMatch(chatSink.text(), /\[DONE\]|"finish_reason":"stop"/);
 const chatPackets = chatSink.text().split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
-assert.equal(chatPackets.at(-1).choices[0].finish_reason, 'stop'); assert.equal(chatPackets.at(-1).incomplete, true);
+assert.equal(chatPackets.at(-1).error.code, 'NATIVE_STREAM_CLOSED_EARLY');
+assert.equal(chatPackets.at(-1).error.status, 502);
 // Provider re-normalizes canonical input: exercise its metadata through JSON,
 // incremental SSE and incomplete output without any real transport/auth.
 let upstream = 0;
@@ -131,7 +132,7 @@ for (const incrementalOutput of [false, true]) for (const incomplete of [false, 
   catch (error) { assert.equal(incomplete, true); assert.equal(error.code, 'NATIVE_STREAM_CLOSED_EARLY'); await delivery.interrupt(error); }
   const final = incrementalOutput ? target.events().at(-1).response : JSON.parse(target.text());
   assert.deepEqual(identities(final.output), expected);
-  assert.equal(final.status, 'completed');
+  assert.equal(final.status, incomplete ? 'failed' : 'completed');
   if (incomplete) { assert.equal(final.incomplete, true); assert.equal(final.error.code, 'NATIVE_STREAM_CLOSED_EARLY'); assert.equal(target.incomplete, true); }
 }
 assert.equal(upstream, 3);

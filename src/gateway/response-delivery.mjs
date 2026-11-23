@@ -96,8 +96,8 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   // value read from Google.
   const estimateUsage = (outputBytes = bytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes });
   const output = [];
-  const sendWire = async chunk => {
-    await write(res, chunk, signal, writeTimeoutMs);
+  const sendWire = async (chunk, writeSignal = signal) => {
+    await write(res, chunk, writeSignal, writeTimeoutMs);
     armKeepalive();
   };
   const responseId = () => meta.id.startsWith('resp_') ? meta.id : 'resp_' + meta.id.replace(/^chatcmpl-/, '');
@@ -112,7 +112,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   const sendChat = (delta, finish_reason = null) => sendWire('data: ' + JSON.stringify({ ...chatBase(),
     ...(finish_reason && meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
     choices: [{ index: 0, delta, finish_reason }], ...(includeUsage ? { usage: estimateUsage() } : {}) }) + '\n\n');
-  const sendResponse = (type, data) => sendWire('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n');
+  const sendResponse = (type, data, writeSignal) => sendWire('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n', writeSignal);
   async function finishResponseItems() {
     for (const item of output) {
       if (item.status === 'completed') continue;
@@ -266,10 +266,20 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   }
   async function interrupt(error) {
     if (settled || res.destroyed || res.writableEnded) { stopKeepalive(); return false; }
-    if (error?.unverifiedOutput === true) {
-      if (!started) { discard(); return false; }
-      content = content.slice(0, publishedLength);
-      bytes = Buffer.byteLength(content) + calls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call)), 0);
+    if (!res.headersSent && (stream || error?.unverifiedOutput === true)) { discard(); return false; }
+    const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
+    const code = safeCode(error);
+    const detail = { code, type: status === 429 ? 'rate_limit_error' : status === 401 ? 'authentication_error' : status < 500 ? 'invalid_request_error' : 'server_error', message: code };
+    if (stream) {
+      settled = true;
+      stopKeepalive();
+      res.incomplete = true;
+      const failure = { ...detail, status };
+      // A request deadline can abort the turn while the downstream socket is still writable.
+      if (route === 'chat') await sendWire('data: ' + JSON.stringify({ error: failure }) + '\n\n', null);
+      else await sendResponse('response.failed', { response: response('failed', failure) }, null);
+      res.end();
+      return true;
     }
     const partial = error?.partialResult ?? { ...meta, content, calls };
     const partialCalls = Array.isArray(partial.calls) ? partial.calls : [];
@@ -281,46 +291,10 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     }
     if (!started && error?.code === 'RESPONSE_TOO_LARGE') { discard(); return false; }
     if (!started && !partial.content?.length && !partialCalls.length) return false;
-    const detail = { code: safeCode(error), type: error.status === 429 ? 'rate_limit_error' : error.status === 401 ? 'authentication_error' : error.status < 500 ? 'invalid_request_error' : 'server_error', message: safeCode(error) };
     res.incomplete = true;
-    if (!stream) {
-      settled = true;
-      (route === 'responses' ? writeResponsesResponse : writeChatResponse)(res, { ...partial, calls: partialCalls, parallelToolCalls, incomplete: true, incompleteDetails: { reason: 'upstream_interrupted', code: detail.code }, outputError: detail });
-      return true;
-    }
-    if (!started) await start(partial);
-    // Decide from what the caller has actually seen, before the held prefix flushes.
-    // Verified post-output upstream silence (HTTP 200, no reset/EOF, clean text) also
-    // finishes cleanly with incomplete metadata instead of trapping callers in retries.
-    const usable = publishedBytes >= PREFIX_BYTES || calls.length > 0 || (error?.postOutputIdleStall === true && content.trim().length > 0);
-    // Deliver whatever the prefix gate was still holding before the error.
-    await emitHeld();
-    if (route === 'chat') {
-      if (usable) {
-        // End the turn on the content already delivered. A caller that treats an
-        // unterminated stream as a failure deletes this text and silently asks the
-        // model for the same answer again, so the partial is terminated as a
-        // finished turn while still being marked incomplete.
-        await sendWire('data: ' + JSON.stringify({ ...chatBase(),
-          ...(meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
-          choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }],
-          incomplete: true, incomplete_details: { reason: 'upstream_interrupted', code: detail.code },
-          ...(includeUsage ? { usage: estimateUsage() } : {}) }) + '\n\n');
-        if (includeUsage) await sendWire('data: ' + JSON.stringify({ ...chatBase(), choices: [], usage: estimateUsage() }) + '\n\n');
-        await sendWire('data: [DONE]\n\n');
-      } else
-        // Nothing usable was shown, so the explicit failure shape stays: an empty or
-        // fragment-only turn may still be retried without splicing output.
-        await sendWire('data: ' + JSON.stringify({ error: detail, incomplete: true }) + '\n\n');
-    } else if (usable) {
-      // Deliberate delivery-completion compatibility, matching Chat's stop branch.
-      // Codex retries response.incomplete even after receiving usable text. Finish
-      // only the delivered items/turn; keep the interruption explicit in extensions
-      // and res.incomplete. This is not proof of full upstream generation completion.
-      await finishResponseItems();
-      await sendResponse('response.completed', { incomplete: true, response: response('completed', detail) });
-    } else await sendResponse('response.incomplete', { response: response('incomplete', detail) });
-    settled = true; stopKeepalive(); res.end(); return true;
+    settled = true;
+    (route === 'responses' ? writeResponsesResponse : writeChatResponse)(res, { ...partial, calls: partialCalls, parallelToolCalls, incomplete: true, incompleteDetails: { reason: 'upstream_interrupted', code: detail.code }, outputError: detail });
+    return true;
   }
   // A retried attempt must not inherit a discarded fragment.
   function discard() {

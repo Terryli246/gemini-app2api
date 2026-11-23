@@ -120,16 +120,15 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: a committ
   const wire = await response.text(); assert.match(wire, /already delivered/); assert.doesNotMatch(wire, /replacement|synthetic-private-response-id/);
   const events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
   if (route === 'responses') {
-    const terminal = events.find(e => e.type === 'response.completed');
-    assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true); assert.equal(terminal.response.status, 'completed');
+    const terminal = events.at(-1);
+    assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.status, 'failed');
     assert.equal(terminal.response.error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
     const calls = terminal.response.output.filter(x => x.type === 'function_call'); assert.equal(calls.length, 1);
     assert.equal(calls[0].arguments, '{"key":"already delivered"}');
-    assert.ok(events.some(e => e.type === 'response.function_call_arguments.done'));
-    assert.ok(!events.some(e => e.type === 'response.incomplete' || e.type === 'response.failed'));
+    assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
   } else {
-    const terminal = events.find(e => e.incomplete); assert.equal(terminal.choices[0].finish_reason, 'tool_calls');
-    assert.equal(terminal.incomplete_details.code, 'NON_MONOTONIC_NATIVE_RESPONSE'); assert.match(wire, /\[DONE\]/);
+    assert.equal(events.at(-1).error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
+    assert.doesNotMatch(wire, /\[DONE\]|"finish_reason":"tool_calls"/);
     assert.equal(events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []).length, 1);
   }
   assert.equal(attempts, 1); const row = f.app.overview().requests[0];

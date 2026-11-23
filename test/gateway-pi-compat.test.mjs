@@ -98,7 +98,7 @@ test('known Google async processing stubs never complete normally; ordinary text
   for (const [model, stream] of [['gemini-argon', false], ['gemini-hydrogen', true]]) {
     const before = f.seen.length;
     const r = await f.api('/v1/chat/completions', { method: 'POST', body: payload(model, stream) });
-    assert.equal(r.status, 200);
+    assert.equal(r.status, stream ? 422 : 200);
     const text = await r.text();
     if (!stream) {
       assert.equal(r.headers.get('x-gemini-incomplete'), 'true');
@@ -107,11 +107,10 @@ test('known Google async processing stubs never complete normally; ordinary text
       assert.equal(body.error.code, 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED');
       assert.equal(body.incomplete_details.code, 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED');
     } else {
-      // A sub-2048-byte fragment keeps the distinct error/incomplete SSE shape: no finish, no [DONE].
-      assert.match(r.headers.get('content-type'), /text\/event-stream/);
-      assert.doesNotMatch(text, /\[DONE\]|"finish_reason":"(stop|tool_calls)"/);
-      const last = JSON.parse(text.trim().split('\n\n').at(-1).slice(6));
-      assert.equal(last.incomplete, true); assert.equal(last.error.code, 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED');
+      assert.match(r.headers.get('content-type'), /application\/json/);
+      const result = JSON.parse(text);
+      assert.equal(result.error.code, 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED');
+      assert.doesNotMatch(text, /agentic_processing_chip/);
     }
     assert.equal(f.seen.length - before, 2);
     const row = f.app.overview().requests[0];

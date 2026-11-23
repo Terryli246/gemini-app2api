@@ -296,6 +296,7 @@ export function createGateway({
   openTurn = openDirectTurn,
   uploadImages,
   downloadImages,
+  postOutputIdleMs,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -336,6 +337,7 @@ export function createGateway({
     uploadImages,
     downloadImages,
     timeoutMs: store.settings().timeoutMs,
+    postOutputIdleMs,
     continuation: store.settings().continuation,
     maxSessions: store.settings().maxSessions,
     sessionTtlMs: store.settings().sessionTtlMs,
@@ -608,7 +610,11 @@ export function createGateway({
         status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
         errorCode = errorPayload(error).error.code;
       }
-      if (interrupted) { status = 200; outputIncomplete = true; return; }
+      if (interrupted) {
+        if (!outputStreaming) status = res.statusCode;
+        outputIncomplete = true;
+        return;
+      }
       if (res.headersSent) status = res.statusCode;
       throw error;
     } finally {

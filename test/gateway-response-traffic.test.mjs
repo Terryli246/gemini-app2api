@@ -45,12 +45,12 @@ test('repeated snapshot traffic is counted once for output; JSON may revise but 
       assert.match(text, /NON_MONOTONIC_NATIVE_RESPONSE/);
       const events = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
       if (route === 'responses') {
-        const terminal = events.find(e => e.type === 'response.completed');
-        assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true);
-        assert.equal(terminal.response.status, 'completed'); assert.equal(terminal.response.error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
+        const terminal = events.at(-1);
+        assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.status, 'failed');
+        assert.equal(terminal.response.error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
       } else {
-        const terminal = events.find(e => e.incomplete);
-        assert.equal(terminal.choices[0].finish_reason, 'stop'); assert.match(text, /\[DONE\]/);
+        assert.equal(events.at(-1).error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
+        assert.doesNotMatch(text, /\[DONE\]|"finish_reason":"stop"/);
       }
       const row = f.app.overview().requests[0]; assert.equal(row.outputIncomplete, true); assert.equal(row.providerAttempts, 1);
     } else { assert.match(text, /final/); assert.doesNotMatch(text, /repeated draft/); }

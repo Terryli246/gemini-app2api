@@ -234,15 +234,13 @@ for (const route of ['chat/completions', 'responses']) for (const kind of ['text
   const r = await f.api('/v1/' + route, { method: 'POST', body, headers }); assert.equal(r.status, 200);
   const wire = await r.text(), events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
   if (route === 'responses') {
-    const terminal = events.find(e => e.type === 'response.completed');
-    assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true);
-    assert.equal(terminal.response.status, 'completed'); assert.equal(terminal.response.error.code, 'NATIVE_STREAM_RESET');
-    assert.equal(terminal.response.incomplete_details.code, 'NATIVE_STREAM_RESET');
-    assert.ok(events.some(e => e.type === (kind === 'tool' ? 'response.function_call_arguments.done' : 'response.output_text.done')));
-    assert.ok(!events.some(e => e.type === 'response.failed' || e.type === 'response.incomplete'));
+    const terminal = events.at(-1);
+    assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.status, 'failed');
+    assert.equal(terminal.response.error.code, 'NATIVE_STREAM_RESET'); assert.equal(terminal.response.error.status, 502);
+    assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
   } else {
-    const terminal = events.find(e => e.incomplete); assert.equal(terminal.choices[0].finish_reason, kind === 'tool' ? 'tool_calls' : 'stop');
-    assert.equal(terminal.incomplete_details.code, 'NATIVE_STREAM_RESET'); assert.match(wire, /\[DONE\]/);
+    const terminal = events.at(-1); assert.equal(terminal.error.code, 'NATIVE_STREAM_RESET'); assert.equal(terminal.error.status, 502);
+    assert.doesNotMatch(wire, /\[DONE\]|"finish_reason":"(?:stop|tool_calls)"/);
   }
   assert.match(wire, kind === 'tool' ? /fixture_lookup/ : /Accepted partial reply/);
   assert.equal(attempts, 1); const row = f.app.overview().requests[0];
@@ -422,7 +420,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
       const committedRes = await fCommitted.api('/v1/' + route, { method: 'POST', body });
       assert.equal(committedRes.status, 200, `${cfg.name}/${route} headersSent stops retry`);
       const wire = await committedRes.text();
-      assert.match(wire, /COMMITTED_SHORT_PREFIX/);
+      assert.doesNotMatch(wire, /COMMITTED_SHORT_PREFIX/);
       assert.match(wire, /NATIVE_UPSTREAM_UNAVAILABLE/);
       assert.equal(attempts, 1, `${cfg.name}/${route} must never open attempt 2 once headersSent=true`);
 

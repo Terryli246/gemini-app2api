@@ -128,18 +128,17 @@ test('disabled recovery ends the soft error as an explicit incomplete terminal, 
     // Only the internal short-output replacement may run (one extra attempt); the third turn must never be requested.
     const f = await fixture({ turns: [phrase, phrase, 'Must not run'], allowFailover: false }); t.after(f.close);
     const r = await f.api('/v1/chat/completions', { method: 'POST', body: { ...request, stream } });
-    assert.equal(r.status, 200); const text = await r.text(); assert.doesNotMatch(text, /Must not run/);
+    assert.equal(r.status, stream ? 502 : 200); const text = await r.text(); assert.doesNotMatch(text, /Must not run/);
     if (stream) {
-      const events = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
-      const terminal = events.at(-1); assert.equal(terminal.incomplete, true); assert.equal(terminal.error.code, 'NATIVE_SOFT_ERROR_RESPONSE');
-      assert.doesNotMatch(text, /\[DONE\]|"finish_reason":"(?:stop|tool_calls)"/);
+      assert.match(r.headers.get('content-type'), /application\/json/);
+      assert.equal(JSON.parse(text).error.code, 'NATIVE_SOFT_ERROR_RESPONSE');
     } else {
       assert.equal(r.headers.get('x-gemini-incomplete'), 'true');
       const result = JSON.parse(text); assert.equal(result.status, 'incomplete'); assert.equal(result.choices[0].finish_reason, null);
       assert.equal(result.error.code, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(result.incomplete_details.code, 'NATIVE_SOFT_ERROR_RESPONSE');
     }
     assert.equal(f.seen.length, 2);
-    const row = f.app.overview().requests[0]; assert.equal(row.errorCode, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(row.outputIncomplete, true);
+    const row = f.app.overview().requests[0]; assert.equal(row.errorCode, 'NATIVE_SOFT_ERROR_RESPONSE'); assert.equal(row.outputIncomplete, stream ? undefined : true);
     assert.ok(f.app.overview().accounts.every(a => a.modelStates['gemini-neon'].state !== 'verified'));
   }
 });
@@ -208,7 +207,8 @@ test('committed SSE output is never replayed or spliced with a second answer on 
       assert.equal(f.seen.length, 1);
       assert.doesNotMatch(text, /SECOND_TURN_MUST_NOT_SPLICE/);
       assert.match(text, /NATIVE_SOFT_ERROR_RESPONSE/);
-      assert.match(text, /"incomplete":true/);
+      assert.match(text, route === 'responses' ? /event: response.failed/ : /data: \{"error":/);
+      assert.doesNotMatch(text, /\[DONE\]|response.completed/);
       const row = f.app.overview().requests[0];
       assert.equal(row.providerAttempts, 1);
       assert.equal(row.outputIncomplete, true);
@@ -247,7 +247,8 @@ test('committed SSE output is never replayed or spliced with a second answer on 
       assert.match(text, /Delivered prefix\./);
       assert.doesNotMatch(text, /SECOND_TURN_MUST_NOT_SPLICE/);
       assert.match(text, /NATIVE_STREAM_RESET/);
-      assert.match(text, /"incomplete":true/);
+      assert.match(text, route === 'responses' ? /event: response.failed/ : /data: \{"error":/);
+      assert.doesNotMatch(text, /\[DONE\]|response.completed/);
       const row = f.app.overview().requests[0];
       assert.equal(row.providerAttempts, 1);
       assert.equal(row.outputIncomplete, true);

@@ -6,10 +6,10 @@ import { writeChatResponse, writeResponsesResponse } from '../src/openai-contrac
 import { createResponseDelivery } from '../src/gateway/response-delivery.mjs';
 import { RESPONSE_TOOL_IDENTITIES as ID } from '../src/responses-tool-namespaces.mjs';
 class Sink extends EventEmitter {
-  chunks = []; destroyed = false; writableEnded = false;
-  writeHead(status, headers) { this.status = status; this.headers = headers; }
+  chunks = []; destroyed = false; writableEnded = false; endCount = 0;
+  writeHead(status, headers) { this.status = status; this.headers = headers; this.headersSent = true; }
   write(chunk) { this.chunks.push(String(chunk)); return true; }
-  end(chunk) { if (chunk) this.write(chunk); this.writableEnded = true; }
+  end(chunk) { if (chunk) this.write(chunk); this.writableEnded = true; this.endCount++; }
   text() { return this.chunks.join(''); }
   events() { return this.text().split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6))); }
 }
@@ -49,36 +49,55 @@ for (const size of [2047, 2048, 3615]) {
   await delivery.accept({ content: 'x'.repeat(size) });
   assert.equal(delivery.publishedBytes, size < 2048 ? 0 : size);
   assert.equal(await delivery.interrupt({ code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502 }), true);
-  const events = sink.events(), last = events.at(-1), usable = size >= 2048;
-  assert.equal(last.type, usable ? 'response.completed' : 'response.incomplete');
-  assert.equal(last.response.status, usable ? 'completed' : 'incomplete');
+  const events = sink.events(), last = events.at(-1);
+  assert.equal(last.type, 'response.failed');
+  assert.equal(last.response.status, 'failed');
   assert.equal(last.response.incomplete, true);
   assert.equal(last.response.error.code, 'NATIVE_STREAM_CLOSED_EARLY');
+  assert.equal(last.response.error.status, 502);
   assert.equal(last.response.incomplete_details.reason, 'upstream_interrupted');
   assert.equal(last.response.usage.input_tokens, 10);
   assert.equal(last.response.usage.estimated, true);
-  assert.equal(last.response.output[0].content[0].text, 'x'.repeat(size));
+  assert.equal(last.response.output[0]?.content[0].text, size >= 2048 ? 'x'.repeat(size) : undefined);
   assert.equal(sink.incomplete, true, 'resumption must not retain this as a complete response');
   assert.deepEqual(events.map(e => e.sequence_number), events.map((_, i) => i));
-  assert.equal(events.filter(e => e.type === 'response.output_item.done').length, usable ? 1 : 0);
-  if (usable) { assert.equal(last.incomplete, true); assert.equal(events.filter(e => e.type === 'response.output_text.done').length, 1); }
+  assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
   const before = sink.text();
   assert.equal(await delivery.interrupt({ code: 'NATIVE_TURN_TIMEOUT', status: 504 }), false);
   await delivery.complete({ ...result, content: 'x'.repeat(size) });
   assert.equal(sink.text(), before, 'terminal events must not repeat');
+  assert.equal(sink.endCount, 1);
   cases++;
 }
 const empty = new Sink(), emptyDelivery = createResponseDelivery(empty, { route: 'responses', stream: true });
 assert.equal(await emptyDelivery.interrupt({ code: 'NATIVE_TURN_TIMEOUT', status: 504 }), false);
 assert.equal(empty.text(), ''); cases++;
+for (const deferEmptyStart of [true, false]) {
+  const sink = new Sink(), delivery = createResponseDelivery(sink, { route: 'chat', stream: true, deferEmptyStart });
+  await delivery.accept({ content: 'held prefix' });
+  const error = { code: 'NATIVE_TURN_TIMEOUT', status: 504 };
+  assert.equal(await delivery.interrupt(error), !deferEmptyStart);
+  assert.equal(await delivery.interrupt(error), false);
+  assert.doesNotMatch(sink.text(), /held prefix|\[DONE\]|"finish_reason":"stop"/);
+  if (deferEmptyStart) {
+    assert.equal(sink.headersSent, undefined);
+    assert.equal(delivery.hasContent, false);
+    assert.equal(sink.endCount, 0);
+  } else {
+    assert.equal(sink.status, 200);
+    assert.deepEqual(sink.events().slice(1), [{ error: { code: error.code, type: 'server_error', message: error.code, status: 504 } }]);
+    assert.equal(sink.endCount, 1);
+  }
+  cases++;
+}
 const toolSink = new Sink(), toolDelivery = createResponseDelivery(toolSink, { route: 'responses', stream: true, model: result.model });
 await toolDelivery.accept({ call: { id: 'call_synthetic', type: 'function', function: { name: 'ns_0', arguments: '{"value":"fixture"}' } },
   response: { [ID]: new Map([['ns_0', { namespace: 'synthetic', name: 'echo' }]]) } });
 await toolDelivery.interrupt({ code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502 });
 const final = toolSink.events().at(-1);
-assert.equal(final.type, 'response.completed'); assert.equal(final.response.incomplete, true);
+assert.equal(final.type, 'response.failed'); assert.equal(final.response.incomplete, true);
 assert.equal(final.response.output[0].namespace, 'synthetic'); assert.equal(final.response.output[0].name, 'echo');
-assert.equal(toolSink.events().filter(e => e.type === 'response.output_item.done').length, 1);
+assert.equal(toolSink.events().filter(e => e.type === 'response.output_item.done').length, 0);
 cases++;
 for (const parallelToolCalls of [undefined, true, false]) for (const stream of [false, true]) for (const incomplete of [false, true]) {
   const content = 'x'.repeat(2048), sink = new Sink();
@@ -93,4 +112,4 @@ for (const parallelToolCalls of [undefined, true, false]) for (const stream of [
   else assert.equal(payload.status, incomplete ? 'incomplete' : 'completed');
   cases++;
 }
-console.log(`PASS: ${cases} offline Responses usage/delivery cases; Chat unchanged, incomplete flag/cache marker retained, zero/short gates preserved`);
+console.log(`PASS: ${cases} offline Chat/Responses usage and delivery cases`);

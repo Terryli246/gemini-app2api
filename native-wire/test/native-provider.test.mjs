@@ -35,6 +35,18 @@ function response() {
 }
 const rejects = (promise, code, status = 502) => assert.rejects(promise, error => error.code === code && error.status === status && !error.message.includes('fixture'));
 
+test('post-output idle timeout defaults to 180000 ms and validates overrides', async () => {
+  const { p } = fixture();
+  assert.equal(p.postOutputIdleMs, 180_000);
+  for (const postOutputIdleMs of [1, 600_000]) {
+    assert.equal(fixture(undefined, { postOutputIdleMs }).p.postOutputIdleMs, postOutputIdleMs);
+  }
+  for (const postOutputIdleMs of [0, 1.5, 600_001]) {
+    assert.throws(() => fixture(undefined, { postOutputIdleMs }), /invalid postOutputIdleMs/);
+    await assert.rejects(p.runTurn('a', request(), undefined, { postOutputIdleMs }), /invalid postOutputIdleMs/);
+  }
+});
+
 test('advertised models are exact modes 3/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
   assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite']);
   const ids = new Set();

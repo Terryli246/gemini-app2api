@@ -336,7 +336,7 @@ test("publish() commits publishedContent/publishedCalls only after onDelta resol
   assert.equal((await oversizedInterruptRes.json()).error.code, "RESPONSE_TOO_LARGE");
 });
 
-test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flushes tool_calls cleanly instead of destroying healthy sockets", async (t) => {
+test("SSE keepalive comments prevent idle bodyTimeout and timeouts send an error after tool calls", async (t) => {
   // 1. SSE keepalive emits periodic comments while idle and stops cleanly on complete().
   const chunks = [];
   const sink = new EventEmitter();
@@ -355,7 +355,7 @@ test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flush
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(chunks.length, afterCompleteCount, "keepalive timer must stop after complete()");
 
-  // 2. REQUEST_DEADLINE after tool_call emission flushes finish_reason: tool_calls + [DONE] cleanly on healthy clients.
+  // 2. The turn timeout sends an error after the tool call has been published.
   const f = await fixture({ accountCount: 1, allowFailover: false });
   t.after(f.close);
   f.store.data.settings.timeoutMs = 100;
@@ -377,9 +377,8 @@ test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flush
   assert.equal(res.status, 200);
   const sseText = await res.text();
   assert.match(sseText, /fixture_lookup/);
-  assert.match(sseText, /"finish_reason":"tool_calls"/);
-  assert.match(sseText, /"incomplete":true/);
-  assert.match(sseText, /data: \[DONE\]/);
+  assert.ok(sseText.endsWith('data: {"error":{"code":"NATIVE_TURN_TIMEOUT","type":"server_error","message":"NATIVE_TURN_TIMEOUT","status":504}}\n\n'));
+  assert.doesNotMatch(sseText, /"finish_reason":"tool_calls"|\[DONE\]/);
 
   // 3. Post-tool-call hallucinated [Caller tool result] cancels upstream immediately instead of waiting for timeoutMs.
   let cancelled = false;
@@ -457,7 +456,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.equal(text1.includes('"incomplete":true'), false, "completed model frame must not be marked incomplete");
   assert.match(text1, /data: \[DONE\]/);
 
-  // 2. Valid tool_call emitted with modelComplete === false, then upstream hangs -> flushes tool_calls cleanly after postToolIdleMs.
+  // 2. A stalled upstream fails after postToolIdleMs once a valid tool call is emitted.
   let cancelled2 = false;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Looking up.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"idle-tool"}}\n```\n';
@@ -479,11 +478,10 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t2 < 3000, "post-tool idle watchdog must finish promptly");
   assert.equal(cancelled2, true);
   assert.match(text2, /idle-tool/);
-  assert.match(text2, /"finish_reason":"tool_calls"/);
-  assert.match(text2, /"incomplete":true/);
-  assert.match(text2, /data: \[DONE\]/);
+  assert.match(text2, /"code":"NATIVE_TURN_TIMEOUT".*"status":504/);
+  assert.doesNotMatch(text2, /"finish_reason":"tool_calls"|\[DONE\]/);
 
-  // 3. Visible text (>2048B) streamed with modelComplete === false, then upstream hangs -> flushes stop + incomplete + [DONE] after postOutputIdleMs.
+  // 3. The post-output watchdog sends an SSE error after committed text.
   let cancelled3 = false;
   const bigReply = "Reply body ".repeat(260);
   f.app.provider.openTurn = () => ({
@@ -504,12 +502,11 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t3 < 3000, "post-output idle watchdog must finish promptly");
   assert.equal(cancelled3, true);
   assert.match(text3, /Reply body/);
-  assert.match(text3, /"finish_reason":"stop"/);
-  assert.match(text3, /"incomplete":true/);
-  assert.match(text3, /data: \[DONE\]/);
+  assert.match(text3, /"code":"NATIVE_TURN_TIMEOUT".*"status":504/);
+  assert.doesNotMatch(text3, /"finish_reason":"stop"|\[DONE\]/);
+  assert.equal(f.app.overview().requests[0].status, 504);
 
-  // 4. Short (<2048B) verified plain text with modelComplete === false that stalls silently finishes cleanly
-  //    on attempt 1 with stop + incomplete:true + [DONE] (no 300s headers timeout and no shortOutputRetry loop).
+  // 4. A stall while the prefix is held returns an HTTP 504 on attempt 1.
   let shortAttempts = 0;
   let shortCancelled = false;
   f.app.provider.openTurn = () => {
@@ -528,15 +525,14 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
     method: "POST",
     body: { model: "gemini-neon", stream: true, messages: [{ role: "user", content: "short stalled reply" }] },
   });
-  assert.equal(resShort.status, 200);
-  const textShort = await resShort.text();
+  assert.equal(resShort.status, 504);
+  assert.match(resShort.headers.get('content-type'), /application\/json/);
+  const shortError = await resShort.json();
   assert.ok(Date.now() - tShort < 3000, "short stalled reply must finish promptly");
   assert.equal(shortAttempts, 1, "clean post-output stall must not waste a shortOutputRetry");
   assert.equal(shortCancelled, true);
-  assert.match(textShort, /Short verified reply stalled before completion flag\./);
-  assert.match(textShort, /"finish_reason":"stop"/);
-  assert.match(textShort, /"incomplete":true/);
-  assert.match(textShort, /data: \[DONE\]/);
+  assert.equal(shortError.error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.doesNotMatch(JSON.stringify(shortError), /Short verified reply/);
 
   // 5. Slow mid-tool-call pause (> postOutputIdleMs) while tool_call fence is still unclosed MUST NOT
   //    be killed prematurely with 504 -> 422; once the closing fence arrives, it completes cleanly.

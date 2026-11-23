@@ -5,6 +5,7 @@ import { StateStore, validateSettings, fault } from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
+import { DEFAULT_POST_OUTPUT_IDLE_MS } from './native-provider.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -33,6 +34,9 @@ async function closeBounded(instance, timeoutMs = 7000) {
 let store, app;
 try {
   loadLocalEnvironment();
+  const postOutputIdleMs = Number(process.env.POST_OUTPUT_IDLE_MS ?? DEFAULT_POST_OUTPUT_IDLE_MS);
+  if (!Number.isInteger(postOutputIdleMs) || postOutputIdleMs < 1 || postOutputIdleMs > 600_000)
+    throw fault('INVALID_POST_OUTPUT_IDLE_MS');
   store = new StateStore();
   const settings = store.settings();
   if (process.env.GATEWAY_HOST !== undefined)
@@ -108,6 +112,7 @@ try {
     probeHosts,
     callbackPort,
     callbackHost,
+    postOutputIdleMs,
   });
   const origin = await app.listen(settings);
   console.log(
@@ -117,6 +122,7 @@ try {
       origin,
       ready: app.overview().ready,
       toolProtocol: "prompt",
+      postOutputIdleMs: app.provider.postOutputIdleMs,
     }),
   );
   let stopping = false;

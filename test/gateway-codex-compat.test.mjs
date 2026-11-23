@@ -179,19 +179,18 @@ test("real gateway releases at most one call with parallel_tool_calls false and 
           const calls = events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? []);
           assert.equal(calls.length, 1);
           const final = events.at(-1);
-          assert.equal(final.choices[0].finish_reason, "tool_calls");
-          assert.equal(final.incomplete, true);
-          assert.equal(final.incomplete_details.code, "PARALLEL_TOOL_CALLS_DISABLED");
-          assert.match(text, /data: \[DONE\]\n\n$/);
+          assert.equal(final.error.code, "PARALLEL_TOOL_CALLS_DISABLED");
+          assert.equal(final.error.status, 502);
+          assert.doesNotMatch(text, /\[DONE\]|"finish_reason":"tool_calls"/);
         } else {
           const final = events.at(-1);
-          assert.equal(final.type, "response.completed");
-          assert.equal(final.incomplete, true);
+          assert.equal(final.type, "response.failed");
+          assert.equal(final.response.status, "failed");
           assert.equal(final.response.incomplete, true);
           assert.equal(final.response.error.code, "PARALLEL_TOOL_CALLS_DISABLED");
           assert.equal(final.response.parallel_tool_calls, false);
           assert.equal(final.response.output.filter((item) => item.type === "function_call").length, 1);
-          assert.equal(events.filter((e) => e.type === "response.function_call_arguments.done").length, 1);
+          assert.equal(events.filter((e) => e.type === "response.function_call_arguments.done").length, 0);
         }
       }
       const row = f.app.overview().requests[0];
