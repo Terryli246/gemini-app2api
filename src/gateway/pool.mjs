@@ -150,7 +150,7 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon" }, execute) {
+  async run({ owner, boundAccountId = null, sessionId, signal, model = "gemini-neon" }, execute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
     if (typeof owner !== "string" || !owner) throw fault("INVALID_OWNER", 401);
@@ -172,7 +172,18 @@ export class AccountPool {
     session.activeRequests++; session.inFlight = true;
     // Affinity is a per-request preference. Concurrent requests do not mutate
     // each other's route or require a single request to own the session.
-    const preferredId = session.accountId, previousModel = session.model, remembered = session.lastFailure;
+    const preferredId = boundAccountId === null ? session.accountId : null;
+    const previousModel = session.model, remembered = session.lastFailure;
+    const available = () => {
+      if (boundAccountId === null) return this.available(model);
+      const account = this.accounts.get(boundAccountId);
+      if (account && !account.enabled) throw fault("ACCOUNT_DISABLED", 503);
+      if (!account || account.status !== "ready" || account.authenticationStatus !== "signed_in" ||
+          !this.routingAllowed(account.id) || this.stats(account.id).inFlight >= 2) {
+        throw fault("ACCOUNT_UNAVAILABLE", 503);
+      }
+      return [account];
+    };
     const tried = new Set();
     let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, sameAccountRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, quotaFailures = 0, outcome = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
@@ -186,9 +197,9 @@ export class AccountPool {
           await sleepWithAbort(delay, signal);
         }
         if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
-        let choices = this.available(model).filter(a => !tried.has(a.id));
+        let choices = available().filter(a => !tried.has(a.id));
         if (!choices.length && sameAccountRetryId) {
-          choices = this.available(model).filter(a => a.id === sameAccountRetryId);
+          choices = available().filter(a => a.id === sameAccountRetryId);
           sameAccountRetryId = null;
         }
         const carried = attempt === 0 ? boundaryRecovery : null;
@@ -197,7 +208,9 @@ export class AccountPool {
           if (alternatives.length) choices = alternatives;
         }
         const pinned = choices.find(a => a.id === preferredId);
-        const account = pinned ?? choices[this.cursor++ % Math.max(1, choices.length)];
+        const account = boundAccountId !== null
+          ? choices[0]
+          : pinned ?? choices[this.cursor++ % Math.max(1, choices.length)];
         if (!account) throw fault("NO_AVAILABLE_ACCOUNTS", 503);
         const stat = this.stats(account.id);
         tried.add(account.id); stat.inFlight++; stat.requests++; stat.lastUsedAt = this.now();
@@ -240,7 +253,7 @@ export class AccountPool {
           if (automaticKind === 'tool_protocol' || automaticKind === 'structured_output') formatRecoveryCode = error.code;
           previous = { id: account.id, reason: automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : kind), quotaFailover: quotaRetry,
             emptyRecovery: emptyRetry, shortOutputRecovery: shortOutputRetry, automaticRecovery: !!automaticKind };
-          const hasAlternative = this.available(model).some(a => !tried.has(a.id));
+          const hasAlternative = boundAccountId === null && this.available(model).some(a => !tried.has(a.id));
           if (!hasAlternative) {
             // A 1-account pool still deserves 1 bounded same-account recovery attempt
             // for transient/empty/format errors; multi-account pools already tried >= 2 distinct accounts.

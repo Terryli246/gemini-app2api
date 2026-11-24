@@ -419,11 +419,21 @@ export function createGateway({
       keyCount: store.listKeys().filter((k) => !k.revokedAt).length,
     };
   };
+  function keyBindingDetails(key) {
+    const account = key.accountId === null ? null : accounts.get(key.accountId);
+    const boundAccount = account ? {
+      id: account.id,
+      enabled: account.enabled,
+      status: account.status,
+      quota: { usageUpdatedAt: account.quota.usageUpdatedAt, usageRows: account.quota.usageRows },
+    } : null;
+    return { ...key, boundAccount };
+  }
   async function execute(
     req,
     res,
     body,
-    { owner, route, playground = false, mcp = false, accountTestId = null } = {},
+    { owner, boundAccountId = null, route, playground = false, mcp = false, accountTestId = null } = {},
   ) {
     if (req.aborted || res.destroyed) return;
     const canonical =
@@ -544,7 +554,7 @@ export function createGateway({
       };
       const output = accountTestId
         ? await pool.runTest(accountTestId, { model: canonical.model, signal: controller.signal }, turn)
-        : await pool.run({ owner, sessionId: sid, signal: controller.signal, model: canonical.model }, turn);
+        : await pool.run({ owner, boundAccountId, sessionId: sid, signal: controller.signal, model: canonical.model }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
@@ -778,7 +788,9 @@ export function createGateway({
         res.end(bytes);
         return;
       }
-      if (p.startsWith("/admin/api/")) {
+      const keyDetail = req.method === "GET" && p.match(/^\/admin\/(?:api\/)?keys\/([a-zA-Z0-9_-]+)$/);
+      const keyBind = req.method === "POST" && p.match(/^\/admin\/(?:api\/)?keys\/([a-zA-Z0-9_-]+)\/bind$/);
+      if (p.startsWith("/admin/api/") || keyDetail || keyBind) {
         if (req.method === "POST" && p === "/admin/api/login") {
           security.checkOrigin(req, adminAllowedOrigins);
           const body = await readJson(req, 4096);
@@ -813,7 +825,16 @@ export function createGateway({
         }
         const session = sensitiveMethods.has(req.method)
           ? security.requireMutation(req, adminAllowedOrigins)
-          : security.requireAdmin(req);
+          : keyDetail ? security.requireCsrf(req) : security.requireAdmin(req);
+        if (keyDetail) return json(res, keyBindingDetails(store.keyDetails(keyDetail[1])));
+        if (keyBind) {
+          const input = await readJson(req, 4096);
+          if (req.aborted || res.destroyed) return;
+          only(input, ["accountId"]);
+          const key = store.bindKey(keyBind[1], input.accountId);
+          auditEvent("key.bound", key.id);
+          return json(res, keyBindingDetails(key));
+        }
         if (p === "/admin/api/logout" && req.method === "POST") {
           security.logout(session);
           res.setHeader("Set-Cookie", security.cookie("", { clear: true }));
@@ -1020,7 +1041,7 @@ export function createGateway({
         throw fault("ENDPOINT_NOT_FOUND", 404);
       }
       if (p.startsWith("/v1/")) {
-        const owner = security.apiOwner(req);
+        const identity = security.apiIdentity(req);
         if (url.search) throw fault("UNSUPPORTED_QUERY_PARAMETER");
         if (p === "/v1/models" && req.method === "GET") {
           return json(res, {
@@ -1050,12 +1071,17 @@ export function createGateway({
           if (allowAutomaticRecovery) {
             const canonical = route === 'responses' ? protocol.normalizeResponsesRequest(body).body : protocol.normalizeChatRequest(body);
             const { sessionId } = resolveSessionIdentity(req.headers, canonical);
-            if (sessionId !== undefined) return await resumption.run({ req, res, owner, sessionId, route, body }, async (input, output) => {
-              try { await execute(input, output, body, { owner, route }); }
-              catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
-            });
+            if (sessionId !== undefined) {
+              // A request accepted under a previous binding belongs to that account.
+              const resumeOwner = identity.boundAccountId === null ? identity.owner
+                : JSON.stringify([identity.owner, identity.boundAccountId]);
+              return await resumption.run({ req, res, owner: resumeOwner, sessionId, route, body }, async (input, output) => {
+                try { await execute(input, output, body, { ...identity, route }); }
+                catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
+              });
+            }
           }
-          return await execute(req, res, body, { owner, route });
+          return await execute(req, res, body, { ...identity, route });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
       }
@@ -1066,7 +1092,7 @@ export function createGateway({
         if (originHeader && !adminAllowedOrigins.has(originHeader)) {
           throw fault("ORIGIN_REJECTED", 403);
         }
-        const owner = security.apiOwner(req);
+        const identity = security.apiIdentity(req);
         if (store.settings().mcpEnabled === false) {
           throw fault("MCP_DISABLED", 403);
         }
@@ -1121,7 +1147,7 @@ export function createGateway({
             configurable: true,
           });
           try {
-            await execute(req, capture, payloadWithChars, { owner, route: "chat", mcp: true });
+            await execute(req, capture, payloadWithChars, { ...identity, route: "chat", mcp: true });
           } finally {
             signal?.removeEventListener("abort", onAbort);
           }
@@ -1195,6 +1221,21 @@ export function createGateway({
                 };
               }
               if (name === "gemini_quota") {
+                if (identity.boundAccountId !== null) {
+                  const account = accounts.get(identity.boundAccountId);
+                  if (!account) throw fault("ACCOUNT_UNAVAILABLE", 503);
+                  const { usageRows, usageUpdatedAt } = account.quota;
+                  const lines = ["Bound Google account quota", `Latest saved usage: ${usageUpdatedAt ?? "unknown"}`];
+                  for (const [index, row] of usageRows.entries()) {
+                    const percent = row.providerPercent === null ? "unknown"
+                      : `${row.providerPercent}%${row.percentMeaning === "used" ? " used" : " (provider reported)"}`;
+                    const refresh = row.timestampMeaning === "window_refresh" && row.providerTimestamp
+                      ? ` (refreshes ${row.providerTimestamp})` : "";
+                    lines.push(`- Usage window ${index + 1}: ${percent}${refresh}`);
+                  }
+                  if (!usageRows.length) lines.push("- No saved usage windows");
+                  return { content: [{ type: "text", text: lines.join("\n") }] };
+                }
                 const text = formatGatewayPoolQuotaSummary({
                   overviewData: overview(),
                   accountsList: accounts.list(),

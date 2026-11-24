@@ -66,6 +66,9 @@ export class Security {
   }
   requireMutation(req, origin) {
     this.checkOrigin(req, origin);
+    return this.requireCsrf(req);
+  }
+  requireCsrf(req) {
     const s = this.requireAdmin(req);
     if (!equal(req.headers["x-csrf-token"], s.csrf))
       throw fault("CSRF_REJECTED", 403);
@@ -88,12 +91,12 @@ export class Security {
   logout(session) {
     this.sessions.delete(session.token);
   }
-  apiOwner(req) {
+  apiIdentity(req) {
     const auth = req.headers.authorization;
     if (typeof auth !== "string" || !auth.startsWith("Bearer "))
       throw fault("INVALID_API_KEY", 401);
-    const owner = this.store.authenticate(auth.slice(7));
-    if (!owner) throw fault("INVALID_API_KEY", 401);
-    return owner.id;
+    const key = this.store.authenticate(auth.slice(7));
+    if (!key) throw fault("INVALID_API_KEY", 401);
+    return { owner: key.id, boundAccountId: key.accountId ?? null };
   }
 }

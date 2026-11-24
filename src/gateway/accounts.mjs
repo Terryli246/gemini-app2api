@@ -157,7 +157,14 @@ export class Accounts {
     };
   }
   list() {
-    return this.store.data.accounts.map((a) => ({
+    return this.store.data.accounts.map(a => this.#snapshot(a));
+  }
+  get(id) {
+    const account = this.store.data.accounts.find(a => a.id === id);
+    return account ? this.#snapshot(account) : null;
+  }
+  #snapshot(a) {
+    return {
       id: a.id,
       label: a.label,
       enabled: a.enabled,
@@ -176,7 +183,7 @@ export class Accounts {
       subscription: safeSubscription(a.subscription),
       terms: safeTerms(a.terms),
       ...(a.lastError ? { lastError: safeAccountError(a.lastError) } : {}),
-    }));
+    };
   }
   record(id) {
     const r = this.store.data.accounts.find((a) => a.id === id);
