@@ -13,6 +13,254 @@ const quota = () => Object.assign(Error('Synthetic quota'), { code: 'NATIVE_QUOT
 const bad = '```tool_call\nnot json\n```';
 const send = (f, body = input) => f.api('/v1/chat/completions', { method: 'POST', body, headers });
 const options = { accountCount: 4, allowFailover: false, allowAutomaticRecovery: true };
+const incompleteHydrogenFrame = text => m(1003, m(1, Buffer.concat([
+  m(1, m(2, m(1, Buffer.from(text)))), v(9, 0), v(41, 1), v(42, 2),
+  m(30, Buffer.from('Used 4 Hydrogen High model')),
+])));
+
+for (const { route, persistent } of [
+  { route: 'responses', persistent: false },
+  { route: 'chat/completions', persistent: true },
+]) {
+  test(`${route}: stalled held text ${persistent ? 'stops after one retry' : 'recovers within the original deadline'}`, async t => {
+    const f = await fixture({ accountCount: 1 });
+    t.after(f.close);
+    f.store.data.settings.timeoutMs = 1200;
+    const budgets = [];
+    const held = 'Synthetic unfinished response.';
+    const incomplete = incompleteHydrogenFrame(held);
+    f.app.provider.openTurn = (_token, { signal, timeoutMs }) => {
+      budgets.push(timeoutMs);
+      const stalled = persistent || budgets.length === 1;
+      return {
+        events: (async function* () {
+          yield { type: 'headers', httpStatus: 200 };
+          if (stalled) {
+            yield { type: 'frame', bytes: incomplete };
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          } else {
+            yield { type: 'frame', bytes: textFrame('Recovered answer', 1, 2) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          }
+        })(),
+        cancel() {},
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false }),
+      };
+    };
+    const body = { model: 'gemini-hydrogen', stream: true, ...(route === 'responses'
+      ? { input: 'Synthetic lookup' } : { messages: [{ role: 'user', content: 'Synthetic lookup' }] }) };
+    const res = await f.api('/v1/' + route, { method: 'POST', body });
+    const text = await res.text();
+    assert.equal(res.status, persistent ? 422 : 200);
+    assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+    assert.equal(budgets.length, 2);
+    assert.ok(budgets[1] > 0 && budgets[1] < budgets[0]);
+    assert.equal(text.includes(held), false);
+    const row = f.app.overview().requests[0];
+    assert.deepEqual(row.providerFailures.map(failure => failure.nativeEvidence.timeoutSource),
+      Array(persistent ? 2 : 1).fill('held_text_idle'));
+    assert.ok(row.providerFailures[0].nativeEvidence.upstreamIdleMs >= 350);
+    if (persistent) {
+      const { error } = JSON.parse(text);
+      assert.equal(error.code, 'GENERATION_FAILED');
+      assert.equal(error.upstream_code, 'NATIVE_TURN_TIMEOUT');
+      assert.equal(res.headers.get('x-should-retry'), 'false');
+    } else {
+      assert.match(text, /Recovered answer/);
+      assert.match(text, /event: response\.completed/);
+    }
+  });
+}
+
+test('a stall after a delivered tool call keeps the turn deadline and cannot replay the call', async t => {
+  const f = await fixture({ accountCount: 2 });
+  t.after(f.close);
+  assert.equal(f.app.provider.postToolIdleMs, 90_000);
+  f.store.data.settings.timeoutMs = 1000;
+  f.app.provider.openTurn = (_token, { signal }) => ({
+    events: (async function* () {
+      yield { type: 'headers', httpStatus: 200 };
+      yield { type: 'frame', bytes: incompleteHydrogenFrame(toolBlock + '\n') };
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    })(),
+    cancel() {},
+  });
+  const res = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  const text = await res.text();
+  const row = f.app.overview().requests[0];
+  assert.equal(res.status, 200);
+  assert.match(text, /"name":"fixture_lookup"/);
+  assert.match(text, /"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.doesNotMatch(text, /\[DONE\]/);
+  assert.equal(row.providerAttempts, 1);
+  assert.equal(row.nativeEvidence.timeoutSource, 'turn_deadline');
+  assert.ok(row.nativeEvidence.upstreamIdleMs >= 900);
+});
+
+test('a tool call awaiting its final newline is protected from the held-text timer', async t => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1200;
+  const prefix = 'Checking.\n' + toolBlock;
+  f.app.provider.openTurn = () => ({
+    events: (async function* () {
+      yield { type: 'frame', bytes: incompleteHydrogenFrame(prefix) };
+      await new Promise(resolve => setTimeout(resolve, 500));
+      yield { type: 'frame', bytes: textFrame(prefix + '\n', 1, 2) };
+      yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+    })(),
+    cancel() {},
+  });
+  const res = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  assert.match(text, /"finish_reason":"tool_calls"/);
+  assert.match(text, /data: \[DONE\]/);
+  assert.equal(f.app.overview().requests[0].providerAttempts, 1);
+});
+
+for (const { model, mode, label, keepalive } of [
+  { model: 'gemini-neon', mode: 3, label: 'Neon' },
+  { model: 'gemini-hydrogen', mode: 1, label: 'Hydrogen' },
+  { model: 'gemini-hydrogen', mode: 1, label: 'Hydrogen', keepalive: true },
+]) test(`Chat: a ${label} stall before a caller tool retries with instructions to send the tool call first${keepalive ? ' after a comment-only keepalive' : ''}`, async t => {
+  const f = await fixture({ accountCount: 1, ...(keepalive ? { keepaliveHeadersDelayMs: 25 } : {}) });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1500;
+  const preamble = 'I will look that up now.';
+  const unfinished = m(1003, m(1, Buffer.concat([
+    m(1, m(2, m(1, Buffer.from(preamble)))), v(9, 0), v(41, mode), v(42, 2),
+    m(30, Buffer.from(`Used 4 ${label} High model`)),
+  ])));
+  const instructions = /If a caller tool is needed and allowed, emit its complete tool_call block before any progress message/;
+  f.app.provider.openTurn = (_token, options) => {
+    f.seen.push(options);
+    const sendCall = instructions.test(options.messages[0].content);
+    return {
+      events: (async function* () {
+        yield { type: 'headers', httpStatus: 200 };
+        if (!sendCall) {
+          yield { type: 'frame', bytes: unfinished };
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+          return;
+        }
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n', mode, 2) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+
+  const res = await send(f, { ...input, model, reasoning_effort: 'high', stream: true });
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  if (keepalive) assert.match(text, /^: keepalive\n\n/);
+  else assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+  assert.equal(f.app.overview().requests[0].providerAttempts, 2);
+  assert.equal(f.app.overview().requests[0].providerFailures[0].nativeEvidence.timeoutSource, 'held_text_idle');
+  assert.equal(f.seen.length, 2);
+  assert.ok(f.seen.every(turn => turn.modeCategory === mode && turn.thinkingLevel === 2));
+  assert.doesNotMatch(f.seen[0].messages[0].content, instructions);
+  assert.match(f.seen[1].messages[0].content, instructions);
+  assert.ok(f.seen[1].messages[0].content.includes(input.messages[0].content));
+  const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const calls = chunks.flatMap(chunk => chunk.choices[0]?.delta.tool_calls ?? []);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].function.name, 'fixture_lookup');
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'sample' });
+  assert.match(text, /"finish_reason":"tool_calls"/);
+  assert.match(text, /data: \[DONE\]/);
+  assert.ok(!text.includes(preamble));
+});
+
+for (const { held, persistent } of [
+  { held: 'text', persistent: false },
+  { held: 'tool', persistent: false },
+  { held: 'tool', persistent: true },
+]) test(`Chat: stalled Pi ${held} with 44 tools ${persistent ? 'stops without sending a tool' : 'recovers with a compact skill index'}`, async t => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1500;
+  const skillDescription = 'Full task description for the synthetic reporting skill.';
+  const skillLocation = '/fixtures/skills/reporting/SKILL.md';
+  const system = [
+    'Keep this unrelated system rule.',
+    '<skills>',
+    'The following skills provide specialized instructions for specific tasks.',
+    "Use the read tool to load a skill's file when the task matches its description.",
+    "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+    '',
+    '<available_skills>',
+    '  <skill>',
+    '    <name>reporting</name>',
+    `    <description>${skillDescription}</description>`,
+    `    <location>${skillLocation}</location>`,
+    '  </skill>',
+    '</available_skills>',
+    '</skills>',
+    'Keep this other unrelated system rule.',
+  ].join('\n');
+  const allTools = Array.from({ length: 44 }, (_, i) => ({
+    type: 'function', function: { ...tools[0].function, name: `fixture_lookup_${i}` },
+  }));
+  const heldOutput = held === 'tool'
+    ? toolBlock.replace('fixture_lookup', 'fixture_lookup_0').replace('sample', 'discarded')
+    : 'Hi! How can I help you today?';
+  const completedOutput = held === 'tool'
+    ? toolBlock.replace('fixture_lookup', 'fixture_lookup_0').replace('sample', 'recovered') + '\n'
+    : 'Hello! How can I help?';
+  const user = held === 'tool' ? 'Read the sample with fixture_lookup_0.' : 'HI';
+  f.app.provider.openTurn = (_token, options) => {
+    f.seen.push(options);
+    const prompt = options.messages[0].content;
+    return {
+      events: (async function* () {
+        yield { type: 'headers', httpStatus: 200 };
+        if (persistent || prompt.includes(skillDescription)) {
+          yield { type: 'frame', bytes: incompleteHydrogenFrame(heldOutput) };
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+          return;
+        }
+        yield { type: 'frame', bytes: textFrame(completedOutput, 1, 2) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const res = await send(f, { model: 'gemini-hydrogen', reasoning_effort: 'high', stream: true,
+    messages: [{ role: 'system', content: system }, { role: 'user', content: user }], tools: allTools });
+  const text = await res.text();
+  assert.equal(res.status, persistent ? 422 : 200);
+  assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+  assert.doesNotMatch(text, /discarded|Hi! How can I help you today\?/);
+  const row = f.app.overview().requests[0];
+  assert.deepEqual(row.providerFailures.map(failure => failure.nativeEvidence.timeoutSource),
+    Array(persistent ? 2 : 1).fill(`held_${held}_idle`));
+  if (persistent) {
+    assert.equal(JSON.parse(text).error.code, 'GENERATION_FAILED');
+    assert.equal(res.headers.get('x-should-retry'), 'false');
+    assert.equal(row.toolCalls, 0);
+  } else {
+    assert.match(text, /data: \[DONE\]/);
+    if (held === 'tool') {
+      assert.match(text, /"finish_reason":"tool_calls"/);
+      const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      const calls = chunks.flatMap(chunk => chunk.choices[0]?.delta.tool_calls ?? []);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].function.name, 'fixture_lookup_0');
+      assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'recovered' });
+    } else assert.match(text, /Hello! How can I help\?/);
+  }
+  const [first, retry] = f.seen.map(turn => turn.messages[0].content);
+  assert.ok(first.includes(skillDescription));
+  assert.ok(!retry.includes(skillDescription));
+  assert.ok(retry.includes(`reporting — ${skillLocation}`));
+  assert.ok(retry.includes('Keep this unrelated system rule.'));
+  assert.ok(retry.includes('Keep this other unrelated system rule.'));
+  assert.ok(retry.includes('[User]\n' + user));
+  assert.ok(allTools.every(tool => retry.includes(JSON.stringify(tool.function.name))));
+  assert.ok(f.seen.every(turn => turn.modeCategory === 1 && turn.thinkingLevel === 2));
+});
 
 test('reset, empty and bad tool JSON recover within one HTTP request and caller loop continues', async t => {
   const f = await fixture({ ...options, turns: [reset(), '', bad, toolBlock, 'Workflow completed.'] }); t.after(f.close);
@@ -95,6 +343,21 @@ test('tool regeneration still enforces schemas, tool-choice and parallel restric
   const noTools = await fixture({ ...options, turns: [toolBlock, 'Answer without tools.'] }); t.after(noTools.close);
   const resultNone = await send(noTools, { ...input, tool_choice: 'none' }); assert.equal(resultNone.status, 200);
   assert.equal((await resultNone.json()).choices[0].message.tool_calls, undefined);
+});
+
+test('single-account Hydrogen Chat SSE regenerates an invalid tool argument before sending the call', async t => {
+  const f = await fixture({ accountCount: 1, allowAutomaticRecovery: true, turns: [toolBlock.replace('"sample"', '3'), toolBlock] });
+  t.after(f.close);
+  const response = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-gemini-provider-attempts'), '2');
+  assert.equal(response.headers.get('x-gemini-recovery-errors'), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
+  const events = (await response.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const calls = events.flatMap(event => event.choices?.[0]?.delta?.tool_calls ?? []);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'sample' });
+  assert.ok(events.some(event => event.choices?.[0]?.finish_reason === 'tool_calls'));
+  assert.match(f.seen[1].messages[0].content, /Gateway automatic recovery/);
 });
 
 test('Responses SSE hides recoverable zero-output intermediate failures before any output commits', async t => {
@@ -192,8 +455,11 @@ test('boundary selection rechecks disabled and busy alternatives, even with extr
   const alternatives = f.store.data.accounts.filter(a => !failed.has(a.id));
   f.store.data.accounts.filter(a => failed.has(a.id)).forEach(a => { a.enabled = false; });
   alternatives[0].enabled = false; f.app.pool.stats(alternatives[1].id).inFlight = 2;
+  const timeoutMs = f.store.data.settings.timeoutMs;
+  f.store.data.settings.timeoutMs = 300;
   const unavailable = await send(f); assert.equal(unavailable.status, 503);
-  assert.equal((await unavailable.json()).error.code, 'NO_AVAILABLE_ACCOUNTS'); assert.equal(f.seen.length, 4);
+  assert.equal((await unavailable.json()).error.code, 'ACCOUNT_QUEUE_TIMEOUT'); assert.equal(f.seen.length, 4);
+  f.store.data.settings.timeoutMs = timeoutMs;
   f.app.pool.stats(alternatives[1].id).inFlight = 0; f.app.pool.allowAutomaticRecovery = false;
   const recovered = await send(f); assert.equal(recovered.status, 200); await recovered.text();
   assert.equal(f.app.overview().requests[0].accountId, alternatives[1].id); assert.equal(f.seen.length, 5);
@@ -231,22 +497,20 @@ for (const route of ['chat/completions', 'responses']) for (const kind of ['text
   const f = await fixture(options); t.after(f.close); let attempts = 0;
   const prefix = 'Accepted partial reply. ' + 'x'.repeat(2200);
   f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
-    yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock : prefix) };
+    yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock + '\n' : prefix) };
     throw reset();
   })(), cancel() {} }; };
   const body = route === 'responses' ? { model: input.model, input: 'Continue.', tools: tools.map(t => ({ type: 'function', ...t.function })), stream: true } : { ...input, stream: true };
   const r = await f.api('/v1/' + route, { method: 'POST', body, headers }); assert.equal(r.status, 200);
   const wire = await r.text(), events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
   if (route === 'responses') {
-    const terminal = events.find(e => e.type === 'response.completed');
-    assert.equal(terminal.incomplete, true); assert.equal(terminal.response.incomplete, true);
-    assert.equal(terminal.response.status, 'completed'); assert.equal(terminal.response.error, null);
-    assert.equal(terminal.response.incomplete_details.code, 'NATIVE_STREAM_RESET');
-    assert.ok(events.some(e => e.type === (kind === 'tool' ? 'response.function_call_arguments.done' : 'response.output_text.done')));
-    assert.ok(!events.some(e => e.type === 'response.failed' || e.type === 'response.incomplete'));
+    const terminal = events.at(-1);
+    assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.status, 'failed');
+    assert.equal(terminal.response.error.code, 'NATIVE_STREAM_RESET'); assert.equal(terminal.response.error.status, 502);
+    assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
   } else {
-    const terminal = events.find(e => e.incomplete); assert.equal(terminal.choices[0].finish_reason, kind === 'tool' ? 'tool_calls' : 'stop');
-    assert.equal(terminal.incomplete_details.code, 'NATIVE_STREAM_RESET'); assert.match(wire, /\[DONE\]/);
+    const terminal = events.at(-1); assert.equal(terminal.error.code, 'NATIVE_STREAM_RESET'); assert.equal(terminal.error.status, 502);
+    assert.doesNotMatch(wire, /\[DONE\]|"finish_reason":"(?:stop|tool_calls)"/);
   }
   assert.match(wire, kind === 'tool' ? /fixture_lookup/ : /Accepted partial reply/);
   assert.equal(attempts, 1); const row = f.app.overview().requests[0];
@@ -426,7 +690,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
       const committedRes = await fCommitted.api('/v1/' + route, { method: 'POST', body });
       assert.equal(committedRes.status, 200, `${cfg.name}/${route} headersSent stops retry`);
       const wire = await committedRes.text();
-      assert.match(wire, /COMMITTED_SHORT_PREFIX/);
+      assert.doesNotMatch(wire, /COMMITTED_SHORT_PREFIX/);
       assert.match(wire, /NATIVE_UPSTREAM_UNAVAILABLE/);
       assert.equal(attempts, 1, `${cfg.name}/${route} must never open attempt 2 once headersSent=true`);
 

@@ -45,7 +45,7 @@ function assertEcho(data, api, effort) {
   );
 }
 
-test("six effort names map explicitly and survive canonical re-normalization on both APIs/models", () => {
+test("effort names map explicitly and survive canonical re-normalization on both APIs/models", () => {
   assert.deepEqual(REASONING_EFFORT_LEVELS, {
     none: 0,
     minimal: 0,
@@ -53,6 +53,7 @@ test("six effort names map explicitly and survive canonical re-normalization on 
     medium: 2,
     high: 2,
     xhigh: 2,
+    max: 2,
   });
   for (const api of ["chat", "responses"])
     for (const model of ["gemini-neon", "gemini-hydrogen", "gemini-flash-lite"])
@@ -116,7 +117,6 @@ test("invalid effort names/types, ambiguous controls and unsupported reasoning r
     for (const effort of [
       "",
       "HIGH",
-      "max",
       "default",
       "auto",
       " high",
@@ -191,7 +191,7 @@ test("native search permits only effort resolving to its already-supported level
 });
 test("all efforts reach actual provider options with honest JSON/SSE echoes and requested/resolved headers", async (t) => {
   const f = await fixture({
-    turns: Array(24).fill("Synthetic effort answer"),
+    turns: Array(4 * Object.keys(REASONING_EFFORT_LEVELS).length).fill("Synthetic effort answer"),
     allowFailover: false,
   });
   t.after(f.close);

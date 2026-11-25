@@ -61,6 +61,23 @@ test('Chat rejects unsupported keys, invalid images/roles/types/settings and amb
   invalid(() => normalizeChatRequest({ messages: history.map(m => m.role === 'assistant' ? { ...m, tool_calls: [{ ...call(), function: { name: 'lookup', arguments: '{"key":"a","key":"b"}' } }] } : m), tools: [tool] }), 'INVALID_TOOL_JSON');
 });
 
+test('Chat strips Magpie’s unsigned Gemini tool marker while preserving tool result linkage', () => {
+  const google = { thought_signature: 'skip_thought_signature_validator' };
+  const replay = (extra_content, result = history[2]) => normalizeChatRequest({
+    messages: [user, { ...history[1], tool_calls: [{ ...call(), extra_content }] }, result],
+    tools: [tool],
+  });
+  const normalized = replay({ google });
+  assert.deepEqual(normalized, normalizeChatRequest({ messages: history, tools: [tool] }));
+  const prompt = buildCanonicalPrompt(normalized).messages[0].content;
+  assert.match(prompt, /CALLER_OUTPUT/);
+  assert.doesNotMatch(prompt, /skip_thought_signature_validator/);
+  invalid(() => replay({ google }, { ...history[2], tool_call_id: 'missing' }), 'INVALID_TOOL_RESULT');
+  invalid(() => replay({ google: { thought_signature: 'other' } }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.thought_signature');
+  invalid(() => replay({ google: { ...google, unknown: true } }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.unknown');
+  invalid(() => replay({ google, unknown: true }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.unknown');
+});
+
 test('Responses uses flat tools, instructions and standard function_call/function_call_output with public call_id', () => {
   const normalized = normalizeResponsesRequest({ model: 'gemini-flash-lite', thinking_level: 0, stream: true, instructions: 'system instruction', tools: [flatTool], tool_choice: { type: 'function', name: 'lookup' }, input: [
     { type: 'message', role: 'developer', content: 'developer instruction' },

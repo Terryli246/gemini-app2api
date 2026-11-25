@@ -29,6 +29,8 @@ const phases = new Set([
   "validate",
   "output",
 ]);
+const timeoutSources = new Set(['request_deadline', 'turn_deadline', 'transport_deadline',
+  'held_text_idle', 'held_tool_idle', 'post_complete_idle', 'post_tool_idle', 'post_output_idle']);
 export function sanitizeUpstreamMessage(value) {
   if (typeof value !== "string" || !value) return null;
   const text = value
@@ -96,6 +98,8 @@ export function safeNativeEvidence(value) {
     grpcStatus: bounded(value.grpcStatus, 0, 16),
     wireEnded: value.wireEnded === true,
     modelCompleted: value.modelCompleted === true,
+    ...(timeoutSources.has(value.timeoutSource) ? { timeoutSource: value.timeoutSource } : {}),
+    ...(bounded(value.upstreamIdleMs, 0, 600_000) !== null ? { upstreamIdleMs: value.upstreamIdleMs } : {}),
     frameCount: bounded(value.frameCount, 0, 4097),
     receivedBytes: bounded(value.receivedBytes, 0, NATIVE_RESPONSE_LIMITS.wireBytes + NATIVE_RESPONSE_LIMITS.queuedBytes),
     observedMode: bounded(value.observedMode, 0, 64),

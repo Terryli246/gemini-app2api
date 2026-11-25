@@ -121,6 +121,7 @@ Open `/admin/` → sign in → **Accounts** → **Google sign-in**, and complete
 | `GATEWAY_AUTOMATIC_RECOVERY=1` | Integrated quota + transport + verified-empty + tool-format recovery (up to `4` non-quota attempts across eligible accounts, plus `1` bounded same-account retry for single-account pools on non-quota/non-auth failures, within the original deadline); default off |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Optional standard outbound HTTP(S) `CONNECT` proxy for Google OAuth and native HTTP/2 RPCs (direct connection when unset); native HTTP/2 turns also send `15s` `PING` + TCP keepalives |
 | `GATEWAY_LIVE_VALIDATION=1` | Strict single-attempt validation mode (disables general failover) |
+| `POST_OUTPUT_IDLE_MS` | Post-output watchdog in milliseconds (`1–600,000`, default `180,000`). The default tool-aware thought hold is capped at `135,000 ms`. |
 | `timeoutMs` / `maxConcurrent` | `180,000 ms` / `8` (admin `PATCH` ranges: `1,000–600,000 ms` / `1–64`; per-account concurrency fixed at `2`) |
 | Body / prompt bounds | `4 MiB` HTTP JSON / `4 MiB` rendered UTF-8 prompt (`16 KiB` for `native_search: true`); optional `maxPromptBytes` (`0` = off) |
 | Session routing TTL / capacity | `3,600,000 ms` / `256` (admin `PATCH` ranges: `1,000–86,400,000 ms` / `1–4,096`) |
@@ -184,7 +185,7 @@ gateway.example.test {
 }
 ```
 
-Disable response buffering on reverse proxies (for example `proxy_buffering off` in Nginx; the gateway also sends `X-Accel-Buffering: no`) and configure proxy upstream read timeouts above `timeoutMs` so incremental SSE streams are delivered smoothly. When an upstream stream breaks after `>= 2,048` bytes of text or a validated tool call has already been flushed, the gateway closes the `200` SSE stream with explicit `incomplete: true` metadata so clients keep the partial output rather than auto-retrying from scratch; see [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness) and [COMPLETION_CONTRACT.md](COMPLETION_CONTRACT.md).
+Disable response buffering on reverse proxies (for example `proxy_buffering off` in Nginx; the gateway also sends `X-Accel-Buffering: no`) and configure proxy upstream read timeouts above `timeoutMs` so incremental SSE streams are delivered smoothly. Qualified interruptions after usable output have been delivered close with `incomplete: true`; hard interruptions emit an explicit SSE failure. See [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness) and [COMPLETION_CONTRACT.md](COMPLETION_CONTRACT.md).
 
 ## Troubleshooting / 排錯
 

@@ -3,7 +3,7 @@ import { fault } from "./state.mjs";
 import { normalizeRoutingAccountIds } from './routing-policy.mjs';
 import { isExplicitQuotaFailure } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
-import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
+import { TOOL_ERRORS, automaticRecoveryKind, isHeldOutputTimeout } from './automatic-recovery.mjs';
 import { ACCOUNT_MODELS, isProviderRejection } from "./provider-state.mjs";
 import { canonicalModel } from "../openai-contract.mjs";
 import { ModelTelemetry } from "./model-telemetry.mjs";
@@ -95,10 +95,10 @@ export function planRetry(failure, ledger, policy, availability) {
     return { action: 'try_alternative', budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs: 0 };
   }
   const canRetrySameAccount =
-    policy.allowAutomaticRecovery &&
     ledger.triedCount === 1 &&
     ledger.sameAccountRetries < 1 &&
-    (SAME_ACCOUNT_RECOVERY_KINDS.has(automaticKind) || shortOutputRetry);
+    ((policy.allowFailover && shortOutputRetry && isHeldOutputTimeout(error?.nativeEvidence?.timeoutSource)) ||
+      (policy.allowAutomaticRecovery && (SAME_ACCOUNT_RECOVERY_KINDS.has(automaticKind) || shortOutputRetry)));
   if (!canRetrySameAccount) {
     return { action: 'stop', quotaFailuresDelta };
   }
@@ -110,6 +110,7 @@ export function planRetry(failure, ledger, policy, availability) {
 export class AccountPool {
   #routingAccountIds;
   #telemetry;
+  #capacityWaiters = new Set();
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
@@ -148,7 +149,24 @@ export class AccountPool {
   available(model = "gemini-neon") {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
-    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready" && this.stats(a.id).inFlight < 2);
+    return this.#readyAccounts().filter(a => this.stats(a.id).inFlight < 2);
+  }
+  #readyAccounts() {
+    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready");
+  }
+  #waitForCapacity(ms, signal) {
+    return new Promise(resolve => {
+      const finish = released => {
+        clearTimeout(timer);
+        this.#capacityWaiters.delete(finish);
+        signal?.removeEventListener('abort', abort);
+        resolve(released);
+      };
+      const abort = () => finish(false);
+      const timer = setTimeout(abort, ms);
+      this.#capacityWaiters.add(finish);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
   }
   snapshotAccounts() {
     return this.accounts.list().map(a => {
@@ -191,6 +209,8 @@ export class AccountPool {
       this.runtime.delete(id);
       this.#telemetry.forgetAccount(id);
     }
+    // Waiters recheck eligibility and claim a slot synchronously in arrival order.
+    for (const wake of this.#capacityWaiters) wake(true);
   }
   async runTest(accountId, { model, signal }, execute) {
     model = canonicalModel(model);
@@ -217,7 +237,7 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon" }, execute) {
+  async run({ owner, boundAccountId = null, sessionId, signal, model = "gemini-neon", accountWaitMs = 0 }, execute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
     if (typeof owner !== "string" || !owner) throw fault("INVALID_OWNER", 401);
@@ -239,10 +259,22 @@ export class AccountPool {
     session.activeRequests++; session.inFlight = true;
     // Affinity is a per-request preference. Concurrent requests do not mutate
     // each other's route or require a single request to own the session.
-    const preferredId = session.accountId, previousModel = session.model, remembered = session.lastFailure;
+    const preferredId = boundAccountId === null ? session.accountId : null;
+    const previousModel = session.model, remembered = session.lastFailure;
+    const available = () => {
+      if (boundAccountId === null) return this.available(model);
+      const account = this.accounts.get(boundAccountId);
+      if (account && !account.enabled) throw fault("ACCOUNT_DISABLED", 503);
+      if (!account || account.status !== "ready" || account.authenticationStatus !== "signed_in" ||
+          !this.routingAllowed(account.id) || this.stats(account.id).inFlight >= 2) {
+        throw fault("ACCOUNT_UNAVAILABLE", 503);
+      }
+      return [account];
+    };
     const tried = new Set();
     let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
+    const capacityDeadline = performance.now() + accountWaitMs;
     try {
       if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);
       const boundaryRecovery = remembered?.model === model ? remembered : null;
@@ -253,9 +285,18 @@ export class AccountPool {
           await sleepWithAbort(delay, signal);
         }
         if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
-        let choices = this.available(model).filter(a => !tried.has(a.id));
+        let choices = available().filter(a => !tried.has(a.id));
+        let waitedForCapacity = false;
+        while (boundAccountId === null && attempt === 0 && accountWaitMs > 0 && !choices.length && this.#readyAccounts().length) {
+          const remaining = Math.ceil(capacityDeadline - performance.now());
+          const released = remaining > 0 && await this.#waitForCapacity(remaining, signal);
+          if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);
+          if (!released || performance.now() >= capacityDeadline) throw fault('ACCOUNT_QUEUE_TIMEOUT', 503);
+          waitedForCapacity = true;
+          choices = this.available(model);
+        }
         if (!choices.length && sameAccountRetryId) {
-          choices = this.available(model).filter(a => a.id === sameAccountRetryId);
+          choices = available().filter(a => a.id === sameAccountRetryId);
           sameAccountRetryId = null;
         }
         const carried = attempt === 0 ? boundaryRecovery : null;
@@ -264,7 +305,9 @@ export class AccountPool {
           if (alternatives.length) choices = alternatives;
         }
         const pinned = choices.find(a => a.id === preferredId);
-        const account = pinned ?? choices[this.cursor++ % Math.max(1, choices.length)];
+        const account = boundAccountId !== null
+          ? choices[0]
+          : pinned ?? choices[this.cursor++ % Math.max(1, choices.length)];
         if (!account) throw fault("NO_AVAILABLE_ACCOUNTS", 503);
         const stat = this.stats(account.id);
         tried.add(account.id); stat.inFlight++; stat.requests++; stat.lastUsedAt = this.now();
@@ -276,7 +319,7 @@ export class AccountPool {
           this.failovers.unshift(event); this.failovers.length = Math.min(100, this.failovers.length); this.onFailover(event);
         }
         try {
-          const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal,
+          const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal, waitedForCapacity,
             failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
           this.#telemetry.succeed(account.id, model, result);
           outcome = { accountId: account.id, model, lastFailure: null };
@@ -302,7 +345,7 @@ export class AccountPool {
             model,
             lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
-          const hasAlternative = this.available(model).some(a => !tried.has(a.id));
+          const hasAlternative = boundAccountId === null && this.available(model).some(a => !tried.has(a.id));
           const decision = planRetry(
             { error, kind, rawAutomaticKind, verifiedEmpty: isVerifiedEmptyResponse(error, model), explicitQuota: isExplicitQuotaFailure(error) },
             { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, sameAccountRetries, triedCount: tried.size },

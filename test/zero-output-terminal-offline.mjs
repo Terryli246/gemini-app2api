@@ -65,13 +65,16 @@ try {
   }
   spec = { code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502, headers: true };
   const invalid = await request('chat', false, { invalid_field: true }); assert.equal(invalid.status, 400); assert.equal((await invalid.json()).error.code, 'UNSUPPORTED_PARAMETER'); cases++;
-  // Even a tiny held prefix is not zero output. Existing SSE error policy stays.
+  // A tiny held prefix fails as JSON. Committed output ends with a wire failure.
   for (const route of ['chat', 'responses']) for (const size of [1, 2048]) {
     spec = { code: 'NATIVE_STREAM_CLOSED_EARLY', status: 502, headers: true, text: 'x'.repeat(size) };
     const res = await request(route, true), wire = await res.text();
-    assert.equal(res.status, 200); assert.equal(wire.includes('GENERATION_FAILED'), false);
+    assert.equal(res.status, size === 2048 ? 200 : 502); assert.equal(wire.includes('GENERATION_FAILED'), false);
     assert.ok(wire.includes('NATIVE_STREAM_CLOSED_EARLY'));
-    if (size === 2048) assert.ok(wire.includes(route === 'chat' ? '[DONE]' : 'response.completed'));
+    if (size === 2048) {
+      assert.match(wire, route === 'chat' ? /data: \{"error":/ : /event: response.failed/);
+      assert.doesNotMatch(wire, /\[DONE\]|response.completed/);
+    } else assert.equal(JSON.parse(wire).error.code, 'NATIVE_STREAM_CLOSED_EARLY');
     cases++;
   }
   spec = { code: 'NATIVE_TURN_TIMEOUT', status: 504, partial: 'hidden partial' };

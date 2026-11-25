@@ -357,6 +357,12 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (suppressed) { consumedChars += consumed; pending = ''; scanned = 0; return events; }
     }
     if (consumed) { consumedChars += consumed; pending = pending.slice(consumed); }
+    if (mode === 'text' && seen > 0 && !inlineTicks && pending.startsWith(CALLER_RESULT_MARKER)) {
+      suppressed = true;
+      pending = '';
+      scanned = 0;
+      return events;
+    }
     scanned = pending.length;
     if (final && pending) {
       const lineStartOffset = consumedChars;

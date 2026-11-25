@@ -17,6 +17,7 @@ import { RequestResumption } from './request-resumption.mjs';
 import { QuotaRefreshJobs } from './quota-refresh-jobs.mjs';
 import { NativeDiagnostic, observeNative } from './native-diagnostic.mjs';
 import { createResponseDelivery } from './response-delivery.mjs';
+import { isHeldOutputTimeout } from './automatic-recovery.mjs';
 import {
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
   buildMcpToolDefinitions,
@@ -198,6 +199,9 @@ function isInternalProbeHost(parsedHost, customProbeHosts = []) {
 const NO_OUTPUT_FAILURES = new Set(['NATIVE_STREAM_CLOSED_EARLY', 'NATIVE_TURN_TIMEOUT',
   'NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED',
   'INCOMPLETE_NATIVE_RESPONSE', 'EMPTY_NATIVE_RESPONSE']);
+const HELD_OUTPUT_IDLE_MS = 45_000;
+const POST_TOOL_IDLE_MS = 90_000;
+const ACCOUNT_WAIT_MS = 15_000;
 export function errorPayload(error) {
   const code =
     typeof error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(error.code)
@@ -294,6 +298,7 @@ export function createGateway({
   openTurn = openDirectTurn,
   uploadImages,
   downloadImages,
+  postOutputIdleMs,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -335,6 +340,8 @@ export function createGateway({
     uploadImages,
     downloadImages,
     timeoutMs: store.settings().timeoutMs,
+    postToolIdleMs: allowFailover ? POST_TOOL_IDLE_MS : null,
+    postOutputIdleMs,
     continuation: store.settings().continuation,
     maxSessions: store.settings().maxSessions,
     sessionTtlMs: store.settings().sessionTtlMs,
@@ -427,11 +434,21 @@ export function createGateway({
       throw fault("PROMPT_SIZE_LIMIT", 413);
     }
   }
+  function keyBindingDetails(key) {
+    const account = key.accountId === null ? null : accounts.get(key.accountId);
+    const boundAccount = account ? {
+      id: account.id,
+      enabled: account.enabled,
+      status: account.status,
+      quota: { usageUpdatedAt: account.quota.usageUpdatedAt, usageRows: account.quota.usageRows },
+    } : null;
+    return { ...key, boundAccount };
+  }
   async function execute(
     req,
     res,
     body,
-    { owner, route, playground = false, mcp = false, accountTestId = null } = {},
+    { owner, boundAccountId = null, route, playground = false, mcp = false, accountTestId = null, onProviderStart } = {},
   ) {
     if (req.aborted || res.destroyed) return;
     // A conversation can grow past the point where the upstream finishes the turn at all.
@@ -449,6 +466,7 @@ export function createGateway({
       throw fault("REMOTE_IMAGES_DISABLED", 403);
     if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
     const outputStreaming = !playground && body.stream === true;
+    const requestDeadline = performance.now() + settings.timeoutMs;
     let hardDestroyTimer = null;
     const controller = new AbortController(),
       timer = setTimeout(() => {
@@ -517,8 +535,17 @@ export function createGateway({
       const turn = async (acc, context) => {
         // A fresh attempt inherits nothing from a discarded short fragment.
         if (providerAttempts > 0) delivery.discard();
+        const timeoutMs = providerAttempts > 0 || context.waitedForCapacity
+          ? Math.ceil(requestDeadline - performance.now()) : settings.timeoutMs;
+        if (timeoutMs < 1) throw Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), {
+          nativeEvidence: { timeoutSource: 'request_deadline' },
+        });
         accountId = acc;
         providerAttempts++;
+        const monitorHeldOutput = allowFailover && publicRequest && outputStreaming && !mcp && !canonical.native_search &&
+          (providerAttempts === 1 || (providerAttempts === 2 && isHeldOutputTimeout(providerFailures[0]?.nativeEvidence?.timeoutSource)));
+        // Leave most of the original deadline available for recovery on short configured timeouts.
+        const heldOutputIdleMs = Math.min(HELD_OUTPUT_IDLE_MS, Math.floor(settings.timeoutMs / 3));
         let attemptDiagnostic = null;
         try { attemptDiagnostic = diagnostic?.attempt(); } catch {}
         if (!res.headersSent) {
@@ -528,9 +555,15 @@ export function createGateway({
           if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
           if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
         }
-        try { return await provider.runTurn(acc, canonical, event => delivery.accept(event), { ...context, timeoutMs: settings.timeoutMs,
+        const retryAfterHeldOutput = providerFailures.some(failure => isHeldOutputTimeout(failure.nativeEvidence?.timeoutSource));
+        onProviderStart?.();
+        try { return await provider.runTurn(acc, canonical, event => delivery.accept(event), { ...context, timeoutMs,
           incrementalOutput: true, outputMode: outputStreaming ? 'stream' : 'buffered',
+          retryAfterHeldOutput,
           getOutputCommitState: delivery.outputCommitState,
+          ...(monitorHeldOutput ? { getHeldOutputIdleMs: kind =>
+            !delivery.attemptDisposition().replayBlocked && !res.writableEnded && (kind === 'tool' || delivery.retryableShortfall)
+              ? heldOutputIdleMs : null } : {}),
           ...(attemptDiagnostic ? { nativeDiagnostic: attemptDiagnostic } : {}) }); }
         catch (error) {
           // Delivery owns the cross-attempt commit boundary: a held tiny prefix
@@ -538,6 +571,11 @@ export function createGateway({
           const disposition = delivery.attemptDisposition(error);
           error.responseStarted = disposition.replayBlocked;
           if (disposition.shortOutput) error.shortOutput = true;
+          if (!disposition.replayBlocked && !error.unverifiedOutput && isHeldOutputTimeout(error.nativeEvidence?.timeoutSource)) {
+            error.shortOutput = true;
+            delivery.discard();
+            delete error.partialResult;
+          }
           const evidence = safeNativeEvidence(error.nativeEvidence);
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
@@ -551,7 +589,8 @@ export function createGateway({
       };
       const output = accountTestId
         ? await pool.runTest(accountTestId, { model: canonical.model, signal: controller.signal }, turn)
-        : await pool.run({ owner, sessionId: sid, signal: controller.signal, model: canonical.model }, turn);
+        : await pool.run({ owner, boundAccountId, sessionId: sid, signal: controller.signal, model: canonical.model,
+          accountWaitMs: publicRequest ? Math.min(ACCOUNT_WAIT_MS, Math.floor(settings.timeoutMs / 3)) : 0 }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
@@ -575,11 +614,14 @@ export function createGateway({
       await delivery.complete(result);
     } catch (error) {
       if (controller.signal.reason?.code === 'REQUEST_DEADLINE') {
-        error = Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), { nativeEvidence: error.nativeEvidence });
+        error = Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), {
+          nativeEvidence: { ...error.nativeEvidence, timeoutSource: 'request_deadline' },
+        });
       } else if (controller.signal.reason?.code === 'SERVER_SHUTDOWN') {
         error = Object.assign(fault('SERVER_SHUTDOWN', 503), { nativeEvidence: error.nativeEvidence });
         if (!res.headersSent) res.setHeader('Retry-After', '2');
       }
+      if (error.code === 'ACCOUNT_QUEUE_TIMEOUT' && !res.headersSent) res.setHeader('Retry-After', '2');
       status =
         Number.isInteger(error.status) &&
         error.status >= 400 &&
@@ -623,7 +665,11 @@ export function createGateway({
         status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
         errorCode = errorPayload(error).error.code;
       }
-      if (interrupted) { status = 200; outputIncomplete = true; return; }
+      if (interrupted) {
+        if (!outputStreaming) status = res.statusCode;
+        outputIncomplete = true;
+        return;
+      }
       if (res.headersSent) status = res.statusCode;
       throw error;
     } finally {
@@ -788,7 +834,9 @@ export function createGateway({
         res.end(bytes);
         return;
       }
-      if (p.startsWith("/admin/api/")) {
+      const keyDetail = req.method === "GET" && p.match(/^\/admin\/(?:api\/)?keys\/([a-zA-Z0-9_-]+)$/);
+      const keyBind = req.method === "POST" && p.match(/^\/admin\/(?:api\/)?keys\/([a-zA-Z0-9_-]+)\/bind$/);
+      if (p.startsWith("/admin/api/") || keyDetail || keyBind) {
         if (req.method === "POST" && p === "/admin/api/login") {
           security.checkOrigin(req, adminAllowedOrigins);
           const body = await readJson(req, 4096);
@@ -823,7 +871,16 @@ export function createGateway({
         }
         const session = sensitiveMethods.has(req.method)
           ? security.requireMutation(req, adminAllowedOrigins)
-          : security.requireAdmin(req);
+          : keyDetail ? security.requireCsrf(req) : security.requireAdmin(req);
+        if (keyDetail) return json(res, keyBindingDetails(store.keyDetails(keyDetail[1])));
+        if (keyBind) {
+          const input = await readJson(req, 4096);
+          if (req.aborted || res.destroyed) return;
+          only(input, ["accountId"]);
+          const key = store.bindKey(keyBind[1], input.accountId);
+          auditEvent("key.bound", key.id);
+          return json(res, keyBindingDetails(key));
+        }
         if (p === "/admin/api/logout" && req.method === "POST") {
           security.logout(session);
           res.setHeader("Set-Cookie", security.cookie("", { clear: true }));
@@ -1030,7 +1087,7 @@ export function createGateway({
         throw fault("ENDPOINT_NOT_FOUND", 404);
       }
       if (p.startsWith("/v1/")) {
-        const owner = security.apiOwner(req);
+        const identity = security.apiIdentity(req);
         if (url.search) throw fault("UNSUPPORTED_QUERY_PARAMETER");
         if (p === "/v1/models" && req.method === "GET") {
           return json(res, {
@@ -1061,12 +1118,17 @@ export function createGateway({
           if (allowAutomaticRecovery) {
             const canonical = route === 'responses' ? protocol.normalizeResponsesRequest(body).body : protocol.normalizeChatRequest(body);
             const { sessionId } = resolveSessionIdentity(req.headers, canonical);
-            if (sessionId !== undefined) return await resumption.run({ req, res, owner, sessionId, route, body }, async (input, output) => {
-              try { await execute(input, output, body, { owner, route }); }
-              catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
-            });
+            if (sessionId !== undefined) {
+              // A request accepted under a previous binding belongs to that account.
+              const resumeOwner = identity.boundAccountId === null ? identity.owner
+                : JSON.stringify([identity.owner, identity.boundAccountId]);
+              return await resumption.run({ req, res, owner: resumeOwner, sessionId, route, body }, async (input, output, onProviderStart) => {
+                try { await execute(input, output, body, { ...identity, route, onProviderStart }); }
+                catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
+              });
+            }
           }
-          return await execute(req, res, body, { owner, route });
+          return await execute(req, res, body, { ...identity, route });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
       }
@@ -1077,7 +1139,7 @@ export function createGateway({
         if (originHeader && !adminAllowedOrigins.has(originHeader)) {
           throw fault("ORIGIN_REJECTED", 403);
         }
-        const owner = security.apiOwner(req);
+        const identity = security.apiIdentity(req);
         if (store.settings().mcpEnabled === false) {
           throw fault("MCP_DISABLED", 403);
         }
@@ -1127,7 +1189,7 @@ export function createGateway({
             configurable: true,
           });
           try {
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true });
+            await execute(req, capture, payloadWithBytes, { ...identity, route: "chat", mcp: true });
           } finally {
             signal?.removeEventListener("abort", onAbort);
           }
@@ -1201,6 +1263,21 @@ export function createGateway({
                 };
               }
               if (name === "gemini_quota") {
+                if (identity.boundAccountId !== null) {
+                  const account = accounts.get(identity.boundAccountId);
+                  if (!account) throw fault("ACCOUNT_UNAVAILABLE", 503);
+                  const { usageRows, usageUpdatedAt } = account.quota;
+                  const lines = ["Bound Google account quota", `Latest saved usage: ${usageUpdatedAt ?? "unknown"}`];
+                  for (const [index, row] of usageRows.entries()) {
+                    const percent = row.providerPercent === null ? "unknown"
+                      : `${row.providerPercent}%${row.percentMeaning === "used" ? " used" : " (provider reported)"}`;
+                    const refresh = row.timestampMeaning === "window_refresh" && row.providerTimestamp
+                      ? ` (refreshes ${row.providerTimestamp})` : "";
+                    lines.push(`- Usage window ${index + 1}: ${percent}${refresh}`);
+                  }
+                  if (!usageRows.length) lines.push("- No saved usage windows");
+                  return { content: [{ type: "text", text: lines.join("\n") }] };
+                }
                 const text = formatGatewayPoolQuotaSummary({
                   overviewData: overview(),
                   accountsList: accounts.list(),

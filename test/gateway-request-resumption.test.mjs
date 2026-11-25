@@ -153,7 +153,8 @@ function wire() {
 test('RAM retention has TTL, capacity and byte bounds; closing clears retained results', async () => {
   const registry = new RequestResumption({ ttlMs: 20, maxEntries: 1, maxBytes: 16 });
   const first = wire(); let finish;
-  const work = registry.run({ ...first, owner: 'o', sessionId: 's', route: 'chat', body: {} }, async (_req, res) => {
+  const work = registry.run({ ...first, owner: 'o', sessionId: 's', route: 'chat', body: {} }, async (_req, res, markStarted) => {
+    markStarted();
     await new Promise(r => { finish = r; }); res.end('safe');
   });
   await until(() => finish); first.res.destroyed = true; first.res.emit('close'); await work;

@@ -35,6 +35,69 @@ function response() {
 }
 const rejects = (promise, code, status = 502) => assert.rejects(promise, error => error.code === code && error.status === status && !error.message.includes('fixture'));
 
+test('post-output idle timeout defaults to 180000 ms and validates overrides', async () => {
+  const { p } = fixture();
+  assert.equal(p.postOutputIdleMs, 180_000);
+  for (const postOutputIdleMs of [1, 600_000]) {
+    assert.equal(fixture(undefined, { postOutputIdleMs }).p.postOutputIdleMs, postOutputIdleMs);
+  }
+  for (const postOutputIdleMs of [0, 1.5, 600_001]) {
+    assert.throws(() => fixture(undefined, { postOutputIdleMs }), /invalid postOutputIdleMs/);
+    await assert.rejects(p.runTurn('a', request(), undefined, { postOutputIdleMs }), /invalid postOutputIdleMs/);
+  }
+});
+
+test('a tool call followed by a pause longer than six seconds can finish within the turn deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waitingForNextFrame = Promise.withResolvers();
+  const nextFrame = Promise.withResolvers();
+  const firstCall = fence + '\n';
+  const secondCall = firstCall + fence.replace('"ls"', '"pwd"') + '\n';
+  const { p } = fixture([], {
+    timeoutMs: 30_000,
+    openTurn: () => ({
+      events: (async function* () {
+        yield event(frame(firstCall, { complete: false }));
+        waitingForNextFrame.resolve();
+        yield await nextFrame.promise;
+        yield end();
+      })(),
+      cancel() {},
+    }),
+  });
+  const deltas = [];
+  const turn = p.runTurn('a', request({ tools }), delta => deltas.push(delta), { incrementalOutput: true });
+  await waitingForNextFrame.promise;
+  assert.equal(deltas.filter(delta => delta.call).length, 1);
+
+  t.mock.timers.tick(6_001);
+  nextFrame.resolve(event(frame(secondCall)));
+
+  const result = await turn;
+  assert.deepEqual(result.calls.map(call => JSON.parse(call.function.arguments).cmd), ['ls', 'pwd']);
+  assert.deepEqual(deltas.flatMap(delta => delta.call ? [delta.call] : []), result.calls);
+});
+
+test('a stalled tool-call stream still fails at the turn deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waitingForNextFrame = Promise.withResolvers();
+  const { p } = fixture([], {
+    timeoutMs: 30_000,
+    openTurn: (_token, { signal }) => ({
+      events: (async function* () {
+        yield event(frame(fence + '\n', { complete: false }));
+        waitingForNextFrame.resolve();
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      })(),
+      cancel() {},
+    }),
+  });
+  const turn = p.runTurn('a', request({ tools }), () => {}, { incrementalOutput: true });
+  await waitingForNextFrame.promise;
+  t.mock.timers.tick(30_000);
+  await rejects(turn, 'NATIVE_TURN_TIMEOUT', 504);
+});
+
 test('advertised models are exact modes 3/1/6, selected model labels, gemini-argon alias, and unique result ids', async () => {
   assert.deepEqual(NATIVE_MODELS, ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite']);
   const ids = new Set();

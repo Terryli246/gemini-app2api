@@ -12,8 +12,9 @@
 
 | 規則 / 錯誤碼 | HTTP 狀態 | 觸發條件與影響範圍 | 解除條件 | 實作模組 |
 |---|---:|---|---|---|
-| `GATEWAY_BUSY` | `429` | 同時執行中的公開生成請求達到全局上限（預設 `8`，可設 `1–64`）。 | 任一執行中請求完成或逾時釋放名額。 | [`pool.mjs`](../src/gateway/pool.mjs) |
+| `GATEWAY_BUSY` | `429` | 執行中及等候帳戶名額的公開生成請求達到全局上限（預設 `8`，可設 `1–64`）。 | 任一請求完成、取消或逾時釋放名額。 | [`app.mjs`](../src/gateway/app.mjs) |
 | `ACCOUNT_BUSY` | `409` / 路由略過 | 單一帳戶同時執行的生成請求達到每帳戶上限（固定 `2`）。指定單一帳戶的 **Test** 操作超額時回 `409`；一般路由則自動改選其他合資格帳戶。 | 該帳戶上的生成回合結束。 | [`pool.mjs`](../src/gateway/pool.mjs) |
+| `ACCOUNT_QUEUE_TIMEOUT` | `503` | 所有合資格帳戶已滿時，公開生成的首次嘗試等候最多 `15` 秒或回合期限的三分之一（取較短者）。等候計入原回合期限。逾時未發送上游請求，回傳 `Retry-After: 2`。 | 任一合資格帳戶釋放名額。 | [`app.mjs`](../src/gateway/app.mjs)、[`pool.mjs`](../src/gateway/pool.mjs) |
 | 帳戶路由資格排除 | `401` / `503` | 停用、未完成登入、`auth_error` 或缺少有效 refresh token 的帳戶不會進入生成路由；無任何合資格帳戶時回 `503 NO_AVAILABLE_ACCOUNTS`。 | 重新完成 Google OAuth 登入或啟用合資格帳戶。 | [`accounts.mjs`](../src/gateway/accounts.mjs)、[`pool.mjs`](../src/gateway/pool.mjs) |
 | `GATEWAY_ROUTING_ACCOUNT_IDS` | `503` | 當啟動環境明確設定帳戶路由白名單時，名單外帳戶不參與生成路由（空陣列 `[]` 代表禁止所有生成路由；預設未設定時允許全部合資格帳戶）。 | 修改私密部署設定並重啟服務。 | [`routing-policy.mjs`](../src/gateway/routing-policy.mjs) |
 | `LOGIN_ALREADY_PENDING` | `409` | 同一時間只允許一個進行中的新增帳戶 Google OAuth 登入流程。 | 該登入流程完成、取消或達 `10` 分鐘上限。 | [`accounts.mjs`](../src/gateway/accounts.mjs) |

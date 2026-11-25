@@ -4,6 +4,16 @@ import { MODEL_MODES, canonicalModel } from '../openai-contract.mjs';
 import { parse } from '../../native-wire/protobuf.mjs';
 import { protocolError } from '../tool-protocol.mjs';
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
+const HARD_STREAM_FAILURES = new Set([
+  'NATIVE_TURN_TIMEOUT', 'NATIVE_TRANSPORT_TIMEOUT', 'NATIVE_STREAM_RESET',
+  'NATIVE_STREAM_CLOSED_EARLY', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED',
+  'INCOMPLETE_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE', 'NON_MONOTONIC_NATIVE_RESPONSE',
+  'PARALLEL_TOOL_CALLS_DISABLED', 'NATIVE_SOFT_ERROR_RESPONSE', 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
+]);
+
+export function isHardStreamInterruption(error) {
+  return HARD_STREAM_FAILURES.has(error?.code) && !error.postToolIdleStall && !error.postOutputIdleStall;
+}
 export function inspectNativeOutput(fields) {
   const singular = (list, number, wire = 2) => {
     const found = list.filter(field => field.number === number);

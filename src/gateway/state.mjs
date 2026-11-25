@@ -480,6 +480,7 @@ export class StateStore {
         this.data.version !== 1 ||
         !Array.isArray(this.data.accounts) ||
         !Array.isArray(this.data.keys) ||
+        this.data.keys.some(k => k?.accountId != null && (typeof k.accountId !== "string" || !k.accountId)) ||
         (this.data.admin !== null && (!this.data.admin?.hash || !this.data.admin?.salt))
       )
         throw fault("INVALID_STATE", 503);
@@ -760,6 +761,7 @@ export class StateStore {
       createdAt: Date.now(),
       lastUsedAt: null,
       revokedAt: null,
+      accountId: null,
     };
     this.data.keys.push(record);
     this.save();
@@ -769,6 +771,7 @@ export class StateStore {
       key,
       preview: maskKey(key),
       copyable: true,
+      accountId: record.accountId,
     };
   }
   listKeys() {
@@ -776,13 +779,37 @@ export class StateStore {
       .filter((entry) => !entry.revokedAt)
       .map(({ hash: _hash, key: secret, ...rest }) => ({
         ...rest,
+        accountId: rest.accountId ?? null,
         copyable: typeof secret === "string" && secret.length > 0,
         preview: maskKey(secret),
       }));
   }
+  #activeKey(id) {
+    const record = this.data.keys.find((k) => k.id === id && !k.revokedAt);
+    if (!record) throw fault("KEY_NOT_FOUND", 404);
+    return record;
+  }
+  keyDetails(id) {
+    const { label, createdAt, lastUsedAt, revokedAt, accountId = null } = this.#activeKey(id);
+    return { id, label, createdAt, lastUsedAt, revokedAt, accountId };
+  }
+  bindKey(id, accountId) {
+    if (typeof accountId !== "string" || !accountId) throw fault("INVALID_ACCOUNT_ID");
+    if (!this.data.accounts.some(a => a.id === accountId)) throw fault("ACCOUNT_NOT_FOUND", 404);
+    const record = this.#activeKey(id);
+    const previous = record.accountId;
+    if (previous !== accountId) {
+      record.accountId = accountId;
+      try { this.save(); } catch (error) {
+        if (previous === undefined) delete record.accountId;
+        else record.accountId = previous;
+        throw error;
+      }
+    }
+    return this.keyDetails(id);
+  }
   revealKey(id) {
-    const r = this.data.keys.find((k) => k.id === id && !k.revokedAt);
-    if (!r) throw fault("KEY_NOT_FOUND", 404);
+    const r = this.#activeKey(id);
     if (typeof r.key !== "string" || !r.key)
       throw fault("KEY_SECRET_UNAVAILABLE", 409);
     return { id: r.id, label: r.label, key: r.key };
@@ -793,7 +820,7 @@ export class StateStore {
       record = this.data.keys.find((v) => !v.revokedAt && equal(hash, v.hash));
     if (!record) return null;
     record.lastUsedAt = Date.now();
-    return { id: record.id };
+    return { id: record.id, accountId: record.accountId ?? null };
   }
   revokeKey(id) {
     const r = this.data.keys.find((k) => k.id === id);

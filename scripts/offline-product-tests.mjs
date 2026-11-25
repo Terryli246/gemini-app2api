@@ -21,6 +21,7 @@ export const productTests = Object.freeze([
   'test/gateway-image-upload.test.mjs',
   'test/gateway-internal-controller.test.mjs',
   'test/gateway-internal-service.test.mjs',
+  'test/gateway-key-account-binding.test.mjs',
   'test/gateway-limits.test.mjs',
   'test/gateway-live-runner.test.mjs',
   'test/gateway-long-context-adversarial.test.mjs',

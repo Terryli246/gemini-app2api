@@ -540,6 +540,103 @@ test("injected transient and auth HTTP failures preserve safe classification, fu
   assert.equal(rejected.app.accounts.access.has("acc-0"), false, "generation permission failure invalidates only cached access");
 });
 
+test("a third public generation waits for a free slot on the sole account", async t => {
+  const f = await fixture({ accountCount: 1 });
+  const release = holdTurns(f, t);
+  const send = () => f.api("/v1/chat/completions", { method: "POST", body: chat });
+  const running = [send(), send()];
+  await until(() => f.seen.length === 2);
+  const queued = send();
+  await until(() => f.app.overview().metrics.active === 3);
+  assert.equal(f.seen.length, 2);
+  assert.equal(f.app.overview().accounts[0].inFlight, 2);
+  release();
+  for (const response of await Promise.all([...running, queued])) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-gemini-provider-attempts'), '1');
+    await response.text();
+  }
+  assert.equal(f.seen.length, 3);
+  assert.ok(f.seen[2].timeoutMs < f.store.settings().timeoutMs);
+});
+
+test("a saturated account queue expires without sending an upstream request", async t => {
+  const f = await setup(t, { accountCount: 1 });
+  f.store.data.settings.timeoutMs = 300;
+  f.app.pool.stats('acc-0').inFlight = 2;
+  const started = performance.now();
+  const response = await f.api("/v1/chat/completions", { method: "POST", body: chat });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error.code, 'ACCOUNT_QUEUE_TIMEOUT');
+  assert.equal(response.headers.get('retry-after'), '2');
+  assert.equal(response.headers.get('x-gemini-provider-attempts'), '0');
+  assert.ok(performance.now() - started >= 90);
+  assert.equal(f.seen.length, 0);
+});
+
+for (const allowAutomaticRecovery of [false, true]) test(
+  `a disconnected queued client never uses a released slot (automatic recovery=${allowAutomaticRecovery})`,
+  async t => {
+    const f = await fixture({ accountCount: 1, allowAutomaticRecovery });
+    const release = holdTurns(f, t);
+    const send = () => f.api("/v1/chat/completions", { method: "POST", body: chat });
+    const running = [send(), send()];
+    await until(() => f.seen.length === 2);
+    const controller = new AbortController();
+    const postQueued = signal => fetch(f.base + '/v1/chat/completions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + f.key.key, 'Content-Type': 'application/json',
+        'X-Session-ID': 'abandoned-queue' },
+      body: JSON.stringify(chat), signal,
+    });
+    const queued = assert.rejects(postQueued(controller.signal), { name: 'AbortError' });
+    await until(() => f.app.overview().metrics.active === 3);
+    controller.abort();
+    await queued;
+    await until(() => f.app.overview().metrics.active === 2);
+    assert.equal(f.app.overview().requestResumption.retained, 0);
+    release();
+    for (const response of await Promise.all(running)) await response.text();
+    assert.equal(f.seen.length, 2);
+
+    const retry = await postQueued();
+    assert.equal(retry.status, 200);
+    if (allowAutomaticRecovery) assert.equal(retry.headers.get('x-gemini-request-resumed'), 'false');
+    await retry.text();
+    assert.equal(f.seen.length, 3);
+  },
+);
+
+test("a shared queued request survives while another subscriber remains connected", async t => {
+  const f = await fixture({ accountCount: 1, allowAutomaticRecovery: true });
+  const release = holdTurns(f, t);
+  const send = () => f.api("/v1/chat/completions", { method: "POST", body: chat });
+  const running = [send(), send()];
+  await until(() => f.seen.length === 2);
+  const controller = new AbortController();
+  const postQueued = signal => fetch(f.base + '/v1/chat/completions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + f.key.key, 'Content-Type': 'application/json',
+      'X-Session-ID': 'shared-queue' },
+    body: JSON.stringify(chat), signal,
+  });
+  const first = assert.rejects(postQueued(controller.signal), { name: 'AbortError' });
+  await until(() => f.app.overview().metrics.active === 3);
+  const second = postQueued();
+  await until(() => f.app.overview().requestResumption.resumed === 1);
+  controller.abort();
+  await first;
+  await until(() => f.app.overview().requestResumption.detached === 1);
+  assert.equal(f.app.overview().metrics.active, 3);
+  assert.equal(f.seen.length, 2);
+
+  release();
+  const response = await second;
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-gemini-request-resumed'), 'true');
+  await response.text();
+  for (const active of await Promise.all(running)) await active.text();
+  assert.equal(f.seen.length, 3);
+});
+
 test("account updates and deletion during generation do not cancel accepted work or resurrect configuration", async t => {
   const f = await fixture({ accountCount: 1, allowFailover: false, turns: ["Accepted work completed"] });
   const release = holdTurns(f, t);

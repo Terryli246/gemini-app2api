@@ -54,7 +54,7 @@ function parsed(raw, route, stream) {
   const events = raw.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
   return { events, text: route === 'chat' ? events.flatMap(e => e.choices ?? []).map(c => c.delta?.content ?? '').join('') : events.filter(e => e.type === 'response.output_text.delta').map(e => e.delta).join(''),
     calls: route === 'chat' ? events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []) : events.filter(e => e.type === 'response.output_item.added' && e.item.type === 'function_call').map(e => e.item),
-    incomplete: events.some(e => e.incomplete || e.type === 'response.incomplete'), code: events.find(e => e.error)?.error?.code ?? events.find(e => e.incomplete_details)?.incomplete_details?.code ?? events.at(-1)?.response?.error?.code ?? events.at(-1)?.response?.incomplete_details?.code };
+    incomplete: events.some(e => e.error || e.type === 'response.failed'), code: events.find(e => e.error)?.error?.code ?? events.at(-1)?.response?.error?.code };
 }
 class Sink extends EventEmitter {
   chunks=[]; destroyed=false; writableEnded=false;
@@ -70,7 +70,12 @@ try {
     current=spec;const before=attempts;
     const body={model:'gemini-argon',stream,...(route==='chat'?{messages:[{role:'user',content:'synthetic revision boundary'}],...(spec.tools?{tools}:{})}:{input:'synthetic revision boundary',...(spec.tools?{tools:tools.map(t=>({type:'function',...t.function}))}:{})})};
     const res=await fetch(base+'/v1/'+(route==='chat'?'chat/completions':'responses'),{method:'POST',headers:{Authorization:'Bearer '+key.key,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
-    const out=parsed(await res.text(),route,stream),expectedError=stream&&spec.streamingError||spec.error;
+    const raw=await res.text(),expectedError=stream&&spec.streamingError||spec.error;
+    if(stream&&spec.error&&!spec.streamingError){
+      assert.equal(res.status,502,spec.name);assert.equal(attempts-before,1);
+      assert.equal(JSON.parse(raw).error.code,expectedError,spec.name);passed++;continue;
+    }
+    const out=parsed(raw,route,stream);
     assert.equal(res.status,200,spec.name);assert.equal(attempts-before,1,'same attempt, no retry or splicing');
     assert.equal(out.text,stream&&spec.streamText!==undefined?spec.streamText:spec.text,`${spec.name}/${route}/${stream}`);
     assert.equal(out.incomplete,!!expectedError,spec.name);assert.equal(out.code??null,expectedError??null,spec.name);

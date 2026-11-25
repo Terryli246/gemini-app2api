@@ -17,7 +17,7 @@ const L = NATIVE_DIAGNOSTIC_LIMITS;
 const eventNames = new Set(['provider_stop', 'provider_cleanup', 'provider_success', 'provider_failure',
   'early_stop_post_tool_hallucination', 'early_stop_post_tool_error',
   'post_complete_idle_finish', 'post_complete_idle_timeout', 'post_tool_error_idle_finish',
-  'post_tool_idle_timeout', 'post_output_idle_timeout',
+  'post_tool_idle_timeout', 'post_output_idle_timeout', 'held_text_idle_timeout', 'held_tool_idle_timeout',
   'transport_open', 'local_stream_close', 'local_session_destroy', 'local_signal_abort', 'local_cancel',
   'transport_failure', 'transport_deadline', 'transport_ping_timeout', 'peer_headers', 'peer_trailers', 'peer_reset',
   'peer_goaway', 'stream_error', 'stream_close', 'stream_end', 'peer_data', 'local_half_close',

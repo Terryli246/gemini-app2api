@@ -86,10 +86,11 @@ export class RequestResumption {
     if (!entry) {
       if (this.#entries.size >= this.maxEntries) throw fault('RESUMABLE_REQUEST_CAPACITY', 503);
       const response = new SharedResponse();
-      entry = { settled: false, attachments: new Set(), bytes: 0, timer: null, promise: null, response, delivered: false };
-      this.#entries.set(key, entry);
       const request = new EventEmitter(); request.headers = { ...req.headers };
-      entry.promise = Promise.resolve().then(() => execute(request, response)).then(() => {
+      entry = { started: false, settled: false, attachments: new Set(), bytes: 0, timer: null, promise: null, request, response, delivered: false };
+      this.#entries.set(key, entry);
+      const markStarted = () => { entry.started = true; };
+      entry.promise = Promise.resolve().then(() => execute(request, response, markStarted)).then(() => {
         const result = response.snapshot();
         if (this.#entries.get(key) !== entry) return result;
         if (result.status >= 400 || result.incomplete) { this.#drop(key, entry); return result; }
@@ -117,7 +118,15 @@ export class RequestResumption {
     const disconnect = () => {
       if (res.writableEnded) return;
       detachOutput();
-      if (entry.attachments.delete(attachment)) this.#detached++;
+      if (entry.attachments.delete(attachment)) {
+        this.#detached++;
+        // Keep in-progress generation resumable, but do not start an orphaned queue entry.
+        if (!entry.started && !entry.settled && entry.attachments.size === 0) {
+          this.#drop(key, entry);
+          entry.request.aborted = true;
+          entry.request.emit('aborted');
+        }
+      }
       detached(null);
     };
     const finish = () => {

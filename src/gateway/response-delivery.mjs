@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import { writeChatResponse, writeResponsesResponse, toChatAnnotations } from '../openai-contract.mjs';
 import { protocolError as fault } from '../tool-protocol.mjs';
+import { isHardStreamInterruption } from './output-recovery.mjs';
 import { responsesCallFields } from '../responses-tool-namespaces.mjs';
 import { toResponsesUsage, estimateUsage as estimateTokenUsage } from '../openai-usage.mjs';
 const MAX = 8 * 1024 * 1024;
@@ -191,8 +192,8 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   // value read from Google.
   const estimateUsage = (outputBytes = bytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes });
   const output = [];
-  const sendWire = async chunk => {
-    await write(res, chunk, signal, writeTimeoutMs);
+  const sendWire = async (chunk, writeSignal = signal) => {
+    await write(res, chunk, writeSignal, writeTimeoutMs);
     armKeepalive();
   };
   const responseId = () => meta.id.startsWith('resp_') ? meta.id : 'resp_' + meta.id.replace(/^chatcmpl-/, '');
@@ -208,7 +209,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   const sendChat = (delta, finish_reason = null) => sendWire('data: ' + JSON.stringify({ ...chatBase(),
     ...(finish_reason && meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
     choices: [{ index: 0, delta, finish_reason }], ...(includeUsage ? { usage: estimateUsage() } : {}) }) + '\n\n');
-  const sendResponse = (type, data) => sendWire('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n');
+  const sendResponse = (type, data, writeSignal) => sendWire('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n', writeSignal);
   async function finishResponseItems() {
     for (const item of output) {
       if (item.status === 'completed') continue;
@@ -364,6 +365,24 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   async function interrupt(error) {
     stopDeferredHeaderTimer();
     if (isSettled() || res.destroyed || res.writableEnded) { stopKeepalive(); return false; }
+    const unavailableWithHeldPrefix = error?.code === 'NATIVE_UPSTREAM_UNAVAILABLE' &&
+      wirePhase !== 'comments_only' && publishedBytes === 0 && calls.length === 0 && bytes > 0;
+    if (stream && (isHardStreamInterruption(error) || unavailableWithHeldPrefix)) {
+      if (!res.headersSent && wirePhase === 'pending') { discard(); stopKeepalive(); return false; }
+      const code = safeCode(error);
+      const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
+      const detail = { code, type: status < 500 ? 'invalid_request_error' : 'server_error', message: code, status };
+      wirePhase = 'settled';
+      stopKeepalive();
+      res.incomplete = true;
+      // A deadline can abort the upstream turn before the client socket closes.
+      if (route === 'chat') await sendWire('data: ' + JSON.stringify({ error: detail }) + '\n\n', null);
+      else await sendResponse('response.failed', {
+        response: response('failed', detail, { reason: 'upstream_interrupted', code }),
+      }, null);
+      res.end();
+      return true;
+    }
     if (error?.unverifiedOutput === true) {
       if (wirePhase !== 'events_started') {
         discard();

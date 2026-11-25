@@ -234,7 +234,7 @@ test("caller cancellation is not reclassified as a provider reset after local cl
 });
 
 test("real gateway keeps a committed validated SSE tool call from a reset native turn with incomplete diagnostics", async (t) => {
-  const wire = await resetFixture(t, { output: textFrame(toolBlock) });
+  const wire = await resetFixture(t, { output: textFrame(toolBlock + '\n') });
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
   f.app.provider.openTurn = wire.openTurn;
@@ -252,10 +252,9 @@ test("real gateway keeps a committed validated SSE tool call from a reset native
   assert.equal(calls[0].function.name, "fixture_lookup");
   assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: "sample" });
   const terminal = events.at(-1);
-  assert.equal(terminal.choices[0].finish_reason, "tool_calls");
-  assert.equal(terminal.incomplete, true);
-  assert.equal(terminal.incomplete_details.code, "NATIVE_STREAM_RESET");
-  assert.match(body, /data: \[DONE\]\n\n$/);
+  assert.equal(terminal.error.code, "NATIVE_STREAM_RESET");
+  assert.equal(terminal.error.status, 502);
+  assert.doesNotMatch(body, /\[DONE\]|"finish_reason":"tool_calls"/);
   assert.equal(f.app.overview().requests[0].toolCalls, 1);
   assert.equal(f.app.overview().requests[0].outputIncomplete, true);
   assert.equal(wire.requests, 1);

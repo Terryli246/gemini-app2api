@@ -34,7 +34,7 @@ export function canonicalModel(model) {
 }
 // Ordinary effort hints must never opt into native asynchronous Deep Think (3).
 // Extended thinking (2) is the existing normal-turn default, not an ordered scale.
-export const REASONING_EFFORT_LEVELS = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 2, high: 2, xhigh: 2 });
+export const REASONING_EFFORT_LEVELS = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 2, high: 2, xhigh: 2, max: 2 });
 function thinkingSettings(body) {
   const controls = [];
   for (const effort of [body.reasoning_effort, body.reasoning?.effort]) {
@@ -408,7 +408,19 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, _imageCa
     if (role === 'assistant' && message.tool_calls !== undefined) {
       if (!Array.isArray(message.tool_calls) || !message.tool_calls.length || message.tool_calls.length > 32) fail('INVALID_TOOL_CALL');
       normalized.tool_calls = message.tool_calls.map(call => {
-        keys(call, ['id', 'type', 'function'], 'messages.tool_calls'); keys(call.function, ['name', 'arguments'], 'messages.tool_calls.function');
+        keys(call, ['id', 'type', 'function', 'extra_content'], 'messages.tool_calls');
+        if (call.extra_content !== undefined) {
+          // Magpie marks unsigned Gemini tool history. The prompt protocol only needs the call and result.
+          const param = 'messages.tool_calls.extra_content';
+          keys(call.extra_content, ['google'], param);
+          const { google } = call.extra_content;
+          if (google === undefined) fail('UNSUPPORTED_PARAMETER', 400, `${param}.google`);
+          keys(google, ['thought_signature'], `${param}.google`);
+          if (google.thought_signature !== 'skip_thought_signature_validator') {
+            fail('UNSUPPORTED_PARAMETER', 400, `${param}.google.thought_signature`);
+          }
+        }
+        keys(call.function, ['name', 'arguments'], 'messages.tool_calls.function');
         const callId = id(call.id);
         if (call.type !== 'function' || seen.has(callId)) fail('INVALID_TOOL_CALL');
         const args = parseBoundedJson(call.function.arguments);

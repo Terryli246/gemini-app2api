@@ -32,6 +32,16 @@ test('fragmented reserved fences are suppressed and standard public call ids are
   rejects(() => s.push('x'), 'SPLITTER_CLOSED');
 });
 
+test('a complete caller-result marker after a tool call is suppressed before the next newline', () => {
+  const splitter = createToolCallSplitter({ policy });
+  assert.equal(splitter.push(fence({ cmd: 'ls' }) + '\n').filter(event => event.type === 'call').length, 1);
+  splitter.push('[Caller tool');
+  assert.equal(splitter.suppressed, false);
+  assert.deepEqual(splitter.push(' result] discarded tail'), []);
+  assert.equal(splitter.suppressed, true);
+  assert.deepEqual(splitter.flush(), []);
+});
+
 test('ordinary JSON fenced samples are text, never executable', () => {
   const sample = 'Example:\n```json\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n```';
   assert.equal(run(sample).map(e => e.text).join(''), sample);

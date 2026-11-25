@@ -14,8 +14,8 @@ import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
 import { quotaDowngradeCode } from './gateway/quota-failover.mjs';
-import { inspectNativeOutput } from './gateway/output-recovery.mjs';
-import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.mjs';
+import { isHardStreamInterruption, inspectNativeOutput } from './gateway/output-recovery.mjs';
+import { TOOL_ERRORS, compactPiSkillCatalog, isHeldOutputTimeout, toolRecoveryInstruction } from './gateway/automatic-recovery.mjs';
 import { validateStructuredOutputText } from './gateway/structured-output.mjs';
 import { mapNativeSearchAnnotations, extractNativeSearchSources } from './gateway/native-search-citations.mjs';
 import { softErrorReason } from './gateway/soft-error.mjs';
@@ -52,9 +52,10 @@ export function selectIdleDeadline(facts, now = Date.now()) {
     ? Math.max(0, facts.postCompleteGraceMs - elapsed(facts.modelCompleteAt))
     : null;
   if (facts.hasLiveToolError || facts.hasClosedToolError) {
+    const errorIdleMs = facts.postToolErrorIdleMs === undefined ? facts.postToolIdleMs : facts.postToolErrorIdleMs;
     const toolErrorRemaining = facts.hasLiveToolError
-      ? (facts.postToolIdleMs === null ? null : Math.max(0, (facts.liveToolErrorDeadline ?? now) - now))
-      : (facts.postToolIdleMs === null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)));
+      ? (errorIdleMs === null ? null : Math.max(0, (facts.liveToolErrorDeadline ?? now) - now))
+      : (errorIdleMs === null ? null : Math.max(0, errorIdleMs - elapsed(facts.lastTextProgressAt)));
     if (toolErrorRemaining !== null && (completeRemaining === null || toolErrorRemaining <= completeRemaining)) {
       return { kind: 'post_tool_error', ms: toolErrorRemaining };
     }
@@ -162,9 +163,10 @@ const validateIdleMs = (value, name) => {
   return value;
 };
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
+export const DEFAULT_POST_OUTPUT_IDLE_MS = 180_000;
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = null, postOutputIdleMs = DEFAULT_POST_OUTPUT_IDLE_MS, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -341,6 +343,8 @@ export class NativeDirectProvider {
     const postToolIdleMs = context.postToolIdleMs === undefined
       ? this.postToolIdleMs
       : validateIdleMs(context.postToolIdleMs, 'postToolIdleMs');
+    // Valid tool output may take longer, but malformed calls retain the upstream 6-second bound.
+    const postToolErrorIdleMs = Math.min(postToolIdleMs ?? 6_000, 6_000);
     const postOutputIdleMs = context.postOutputIdleMs === undefined
       ? this.postOutputIdleMs
       : validateIdleMs(context.postOutputIdleMs, 'postOutputIdleMs');
@@ -354,7 +358,7 @@ export class NativeDirectProvider {
       ? validateIdleMs(context.maxPostOutputThoughtHoldMs, 'maxPostOutputThoughtHoldMs')
       : this.maxPostOutputThoughtHoldMs !== undefined
         ? this.maxPostOutputThoughtHoldMs
-        : (postOutputToolIdleMs === null ? null : Math.min(600_000, postOutputToolIdleMs * 3));
+        : (postOutputToolIdleMs === null ? null : Math.min(135_000, postOutputToolIdleMs * 3));
     const body = normalizeChatRequest(canonicalChatBody, { allowAutoModel: this.allowAutoModel });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
     const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode, context.recoveryReason);
@@ -370,6 +374,20 @@ export class NativeDirectProvider {
     };
     if (this.allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
     const policy = compileToolPolicy(body.tools, body.tool_choice);
+    let compactedMessages = null;
+    if (context.retryAfterHeldOutput || context.getHeldOutputIdleMs) {
+      const compacted = body.messages.map(message => {
+        if (message.role !== 'system' || typeof message.content !== 'string') return message;
+        const content = compactPiSkillCatalog(message.content);
+        return content === message.content ? message : { ...message, content };
+      });
+      if (compacted.some((message, i) => message !== body.messages[i])) compactedMessages = compacted;
+    }
+    if (context.retryAfterHeldOutput) {
+      if (compactedMessages) body.messages = compactedMessages;
+      if (policy.enabled) body.messages.push({ role: 'system',
+        content: '[Gateway retry after output stalled] If a caller tool is needed and allowed, emit its complete tool_call block before any progress message or acknowledgement. If no tool is needed, provide the answer directly while respecting the requested output format.' });
+    }
     let { messages, images } = buildCanonicalPrompt(body);
     messages = appendRecovery(messages);
     const isAutoModel = this.allowAutoModel && body.model === 'gemini-auto';
@@ -382,6 +400,7 @@ export class NativeDirectProvider {
     const note = (name, values) => observeNative(context.nativeDiagnostic, 'event', name, values);
     let turn, iterator, timer, rejectDeadline;
     const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
+    const timeout = source => Object.assign(protocolError('NATIVE_TURN_TIMEOUT', 504), { timeoutSource: source });
     const stop = error => {
       note('provider_stop', { code: error?.code });
       rejectDeadline(error);
@@ -389,15 +408,16 @@ export class NativeDirectProvider {
       try { turn?.cancel(); } catch {}
     };
     const abort = () => stop(context.signal?.reason?.code === 'REQUEST_DEADLINE'
-      ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
+      ? timeout('request_deadline') : protocolError('NATIVE_TURN_ABORTED', 499));
     context.signal?.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
+    timer = setTimeout(() => stop(timeout('turn_deadline')), timeoutMs);
     const bounded = promise => Promise.race([promise, deadline]);
     const requiresHydrogen = body.model === 'gemini-hydrogen';
     const requiresNeon = body.model === 'gemini-neon';
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
+    let lastUpstreamEventAt = null;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
     const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? ''));
     const attributionVerified = () => attributionMatches(observedAttribution);
@@ -545,7 +565,7 @@ export class NativeDirectProvider {
         const snap = (verified && !liveToolError) ? classifyIdleSnapshot() : { kind: 'none' };
         const hasParsedCalls = liveCalls.length > 0 || snap.hasCalls === true;
         const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
-        const { kind: idleKind, ms: idleMs } = selectIdleDeadline({
+        let { kind: idleKind, ms: idleMs } = selectIdleDeadline({
           verified,
           hasText: rawText.trim().length > 0,
           hasLiveToolError: Boolean(liveToolError),
@@ -561,10 +581,24 @@ export class NativeDirectProvider {
           modelCompleteAt,
           postCompleteGraceMs,
           postToolIdleMs,
+          postToolErrorIdleMs,
           postOutputIdleMs,
           postOutputToolIdleMs,
           maxPostOutputThoughtHoldMs,
         });
+        // A validated but undispatched Pi tool fence can wait for its closing newline.
+        if (snap.kind === 'clean_output' && liveCalls.length === 0 && !modelComplete &&
+            (!snap.hasCalls || compactedMessages)) {
+          const heldKind = snap.hasCalls ? 'tool' : 'text';
+          const heldBudget = context.getHeldOutputIdleMs?.(heldKind);
+          if (heldBudget > 0 && lastUpstreamEventAt !== null) {
+            const heldRemaining = Math.max(0, heldBudget - (performance.now() - lastUpstreamEventAt));
+            if (idleMs === null || heldRemaining < idleMs) {
+              idleKind = `held_${heldKind}`;
+              idleMs = heldRemaining;
+            }
+          }
+        }
         const nextPromise = iterator.next();
         if (idleMs === null) return bounded(nextPromise);
         nextPromise.catch(() => {});
@@ -609,7 +643,7 @@ export class NativeDirectProvider {
             textBytes: Buffer.byteLength(rawText),
           });
           try { turn?.cancel(); } catch {}
-          const idleError = protocolError('NATIVE_TURN_TIMEOUT', 504);
+          const idleError = timeout(`${idleKind}_idle`);
           if (idleKind === 'post_tool' && item.verified && (liveCalls.length > 0 || finalSnap.hasCalls === true)) {
             idleError.postToolIdleStall = true;
             if (!incremental && finalSnap.kind === 'clean_output') validatedIdleOutput = finalSnap;
@@ -622,6 +656,7 @@ export class NativeDirectProvider {
         }
         if (item.done) break;
         const event = item.value;
+        lastUpstreamEventAt = performance.now();
         if (incremental && event.type === 'headers') { await deliver({ start: true, response: identity }); continue; }
         if (event.type === 'frame') {
           frames++;
@@ -747,7 +782,7 @@ export class NativeDirectProvider {
               if (!sinkFailed && TOOL_ERRORS.has(splitError?.code)) {
                 liveToolError = splitError;
                 liveToolErrorTailStart = Number.isInteger(splitError.postFenceOffset) ? splitError.postFenceOffset : rawText.length;
-                liveToolErrorDeadline = postToolIdleMs === null ? null : Date.now() + postToolIdleMs;
+                liveToolErrorDeadline = Date.now() + postToolErrorIdleMs;
               } else {
                 throw splitError;
               }
@@ -872,8 +907,13 @@ export class NativeDirectProvider {
       note('provider_success');
       return result;
     } catch (error) {
+      const timeoutSource = error?.code === 'NATIVE_TRANSPORT_TIMEOUT' ? 'transport_deadline' : error?.timeoutSource;
+      const upstreamIdleMs = timeoutSource && lastUpstreamEventAt !== null
+        ? Math.round(performance.now() - lastUpstreamEventAt) : null;
       const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
-      if (incremental && !liveToolError && modeVerified && !sinkFailed) {
+      // Recovery replaces the entire undispatched attempt. Flushing here would
+      // send a buffered call to the client before the gateway could retry.
+      if ((context.outputMode !== 'stream' || !isHardStreamInterruption(error)) && !isHeldOutputTimeout(timeoutSource) && incremental && !liveToolError && modeVerified && !sinkFailed) {
         try { await publish(liveSplitter.flush()); }
         catch (flushError) {
           if (sinkFailed) error = flushError;
@@ -909,6 +949,8 @@ export class NativeDirectProvider {
         connectionEndObserved: transport.connectionEndObserved,
         streamCloseCode: transport.streamCloseCode,
         upstreamMessage: transport.grpcMessage,
+        ...(timeoutSource ? { timeoutSource } : {}),
+        ...(upstreamIdleMs !== null ? { upstreamIdleMs } : {}),
         wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,

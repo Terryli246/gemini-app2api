@@ -7,6 +7,30 @@ export const TOOL_ERRORS = new Set(['MALFORMED_TOOL_CALL', 'INVALID_TOOL_JSON', 
   'TOOL_CHOICE_MISMATCH', 'TOOL_CALL_NOT_ALLOWED', 'PARALLEL_TOOL_CALLS_DISABLED']);
 const STRUCTURED_OUTPUT_ERRORS = new Set(['INVALID_STRUCTURED_OUTPUT_JSON', 'STRUCTURED_OUTPUT_SCHEMA_MISMATCH']);
 const TRANSPORT_ERRORS = new Set(['NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED', 'NATIVE_STREAM_CLOSED_EARLY']);
+const PI_SKILLS_START = /^<skills>\nThe following skills provide specialized instructions for specific tasks\.\n(?:Use the read tool to load|Use bash to load|Load) a skill's file when the task matches its description\.\nResolve relative paths against the skill's directory \(parent of SKILL\.md\)\. Use absolute paths in tool calls\.\n\n<available_skills>\n/m;
+const PI_SKILLS_END = '\n</available_skills>\n</skills>';
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+export function isHeldOutputTimeout(source) {
+  return source === 'held_text_idle' || source === 'held_tool_idle';
+}
+
+export function compactPiSkillCatalog(prompt) {
+  const opening = PI_SKILLS_START.exec(prompt);
+  if (!opening) return prompt;
+  const start = opening.index + opening[0].length;
+  const end = prompt.indexOf(PI_SKILLS_END, start);
+  if (end === -1) return prompt;
+  const catalog = prompt.slice(start, end);
+  const entries = [...catalog.matchAll(/^  <skill>\n    <name>([^<\n]+)<\/name>\n    <description>[^<]*<\/description>\n    <location>([^<\n]+)<\/location>\n  <\/skill>$/gm)];
+  if (!entries.length || entries.map(entry => entry[0]).join('\n') !== catalog) return prompt;
+  const decode = value => value.replace(/&(amp|lt|gt|quot|apos);/g, (_entity, name) => XML_ENTITIES[name]);
+  const index = entries.map(([, name, location]) => `${decode(name)} — ${decode(location)}`).join('\n');
+  const instructions = opening[0].replace('when the task matches its description', 'when the skill is relevant')
+    .replace('<available_skills>\n', 'Skill discovery catalog (name and absolute file path):\n');
+  return prompt.slice(0, opening.index) + instructions + index + '\n</skills>' + prompt.slice(end + PI_SKILLS_END.length);
+}
+
 const JSON_REASON_HINTS = Object.freeze({
   multiple_root_values: ' The previous tool_call block failed JSON parsing (multiple_root_values): never put multiple JSON objects inside one tool_call fence; open a separate ```tool_call block for each call.',
   raw_newline_in_string: ' The previous tool_call block failed JSON parsing (raw_newline_in_string): encode all newlines inside JSON string values as \\n, never raw line breaks.',
