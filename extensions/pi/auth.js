@@ -1,6 +1,6 @@
 import { startLoopbackLogin as defaultStartLoopbackLogin, refreshNativeCredential as defaultRefreshNativeCredential } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
-import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
 
@@ -48,14 +48,16 @@ export function createGeminiOAuthAuth({
   startLoopbackLogin = defaultStartLoopbackLogin,
   refreshNativeCredential = defaultRefreshNativeCredential,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
-  fetchGoogleUsageInfo = defaultFetchGoogleUsageInfo,
+  fetchGoogleSubscription,
+  fetchGoogleUsageInfo,
   decodeSubscription = defaultDecodeSubscription,
   defaultProfile = DEFAULT_OAUTH_PROFILE,
   env = process.env,
 } = {}) {
+  const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
   async function detectSubscriptionTier(accessToken, { signal } = {}) {
     try {
-      const { payload } = await fetchGoogleUsageInfo(accessToken, { signal, timeoutMs: 8000 });
+      const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
       const sub = decodeSubscription(payload);
       return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
     } catch (error) {
@@ -180,7 +182,7 @@ export function createGeminiOAuthAuth({
       refresh: scoped.refreshToken || tokens.refreshToken,
       access: scoped.accessToken,
       expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds),
-      ...(subscriptionTier !== 'unknown' ? { subscriptionTier } : {}),
+      ...(subscriptionTier !== 'unknown' ? { subscriptionTier, subscriptionRpc: 'GetUserStatus' } : {}),
     };
   }
 
@@ -191,14 +193,16 @@ export function createGeminiOAuthAuth({
     const config = resolveOAuthConfig({ defaultProfile, env });
     const refreshed = await refreshNativeCredential(config, credential.refresh, { signal });
     const detectedTier = await detectSubscriptionTier(refreshed.accessToken, { signal });
-    const subscriptionTier = detectedTier !== 'unknown' ? detectedTier : credential.subscriptionTier;
+    const verifiedPrior = credential.subscriptionRpc === 'GetUserStatus' ? credential.subscriptionTier : undefined;
+    const subscriptionTier = detectedTier !== 'unknown' ? detectedTier : verifiedPrior;
+    const { subscriptionTier: _oldTier, subscriptionRpc: _oldRpc, ...rest } = credential;
     return {
-      ...credential,
+      ...rest,
       type: 'oauth',
       refresh: refreshed.refreshToken || credential.refresh,
       access: refreshed.accessToken,
       expires: computeExpiresAtMs(refreshed.expiresInSeconds),
-      ...(subscriptionTier ? { subscriptionTier } : {}),
+      ...(subscriptionTier ? { subscriptionTier, subscriptionRpc: 'GetUserStatus' } : {}),
     };
   }
 

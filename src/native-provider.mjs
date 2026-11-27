@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { parse } from '../native-wire/protobuf.mjs';
 import { decodeClientGenerateResponse } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
-import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
+import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
 import { safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
@@ -359,7 +359,11 @@ export class NativeDirectProvider {
       : this.maxPostOutputThoughtHoldMs !== undefined
         ? this.maxPostOutputThoughtHoldMs
         : (postOutputToolIdleMs === null ? null : Math.min(135_000, postOutputToolIdleMs * 3));
-    const body = normalizeChatRequest(canonicalChatBody, { allowAutoModel: this.allowAutoModel });
+    const body =
+      context.preNormalized === true &&
+      canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel
+        ? canonicalChatBody
+        : normalizeChatRequest(canonicalChatBody, { allowAutoModel: this.allowAutoModel });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
     const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode, context.recoveryReason);
     const appendRecovery = promptMessages => {
@@ -383,12 +387,14 @@ export class NativeDirectProvider {
       });
       if (compacted.some((message, i) => message !== body.messages[i])) compactedMessages = compacted;
     }
-    if (context.retryAfterHeldOutput) {
-      if (compactedMessages) body.messages = compactedMessages;
-      if (policy.enabled) body.messages.push({ role: 'system',
+    let promptBody = body;
+    if (context.retryAfterHeldOutput && (compactedMessages || policy.enabled)) {
+      const retryMessages = [...(compactedMessages ?? body.messages)];
+      if (policy.enabled) retryMessages.push({ role: 'system',
         content: '[Gateway retry after output stalled] If a caller tool is needed and allowed, emit its complete tool_call block before any progress message or acknowledgement. If no tool is needed, provide the answer directly while respecting the requested output format.' });
+      promptBody = { ...body, messages: retryMessages };
     }
-    let { messages, images } = buildCanonicalPrompt(body);
+    let { messages, images } = promptBody[CANONICAL_BUILT] ?? buildCanonicalPrompt(promptBody);
     messages = appendRecovery(messages);
     const isAutoModel = this.allowAutoModel && body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
@@ -455,9 +461,88 @@ export class NativeDirectProvider {
       return context.outputMode === 'buffered' ? { publishedBytes: 0, toolCallCount: 0 }
         : { publishedBytes: Buffer.byteLength(publishedContent), toolCallCount: publishedCalls };
     };
-    const publish = async items => {
+    // Gemini App may revise a same-id snapshot mid-stream, including inside tool_call
+    // bodies. Hold calls and their following text for revisable snapshots.
+    // Streams without a response ID accept only append-only updates and can
+    // deliver validated calls immediately under the existing commit boundary.
+    const deferCalls = () => context.deferToolCalls === true && snapshotId !== null;
+    const visibleText = (items, content, splitter, final) => {
+      if (!deferCalls() || final) return content + splitter.preview();
+      let text = '';
+      for (const item of items) {
+        if (item.type === 'call') return text;
+        text += item.text;
+      }
+      return text + splitter.preview();
+    };
+    // Same-id revision after output was committed: accept it only if replaying the new
+    // snapshot reproduces everything already delivered (visible text prefix + identical calls).
+    // A recoverable TOOL_ERRORS failure in an unpublished tail is deferred so a subsequent
+    // same-id revision can still repair the draft without leaking old held calls.
+    const tryRebaseLive = nextText => {
+      let splitter = createToolCallSplitter({ policy });
+      let items;
+      let rebaseToolError = null;
+      try {
+        items = splitter.push(nextText);
+      } catch (splitError) {
+        if (!TOOL_ERRORS.has(splitError?.code)) return false;
+        const replay = createToolCallSplitter({ policy });
+        items = [];
+        for (let pos = 0; pos < nextText.length;) {
+          const nl = nextText.indexOf('\n', pos);
+          const end = nl < 0 ? nextText.length : nl + 1;
+          try {
+            items.push(...replay.push(nextText.slice(pos, end)));
+          } catch (lineErr) {
+            if (!TOOL_ERRORS.has(lineErr?.code)) return false;
+            rebaseToolError = lineErr;
+            break;
+          }
+          pos = end;
+        }
+        if (!rebaseToolError) return false;
+        splitter = replay;
+      }
+      let content = '';
+      const calls = [];
+      for (const item of items) {
+        if (item.type === 'content') content += item.text;
+        else calls.push(item.call);
+      }
+      if (calls.length < publishedCalls) return false;
+      for (let i = 0; i < publishedCalls; i++) {
+        if (calls[i].function.name !== liveCalls[i].function.name || calls[i].function.arguments !== liveCalls[i].function.arguments) return false;
+      }
+      if (!visibleText(items, content, splitter, false).startsWith(publishedContent)) return false;
+      // Preserve IDs of calls that were already delivered.
+      let callIndex = 0;
+      for (const item of items) {
+        if (item.type === 'call') {
+          if (callIndex < publishedCalls) item.call = liveCalls[callIndex];
+          calls[callIndex] = item.call;
+          callIndex++;
+        }
+      }
+      liveSplitter = splitter;
+      liveItems = items;
+      liveContent = content;
+      liveCalls = calls;
+      liveSyncedLength = nextText.length;
+      if (rebaseToolError) {
+        liveToolError = rebaseToolError;
+        liveToolErrorTailStart = Number.isInteger(rebaseToolError.postFenceOffset) ? rebaseToolError.postFenceOffset : nextText.length;
+        liveToolErrorDeadline = Date.now() + postToolErrorIdleMs;
+      } else {
+        liveToolError = null;
+        liveToolErrorTailStart = 0;
+        liveToolErrorDeadline = null;
+      }
+      return true;
+    };
+    const publish = async (items, { final = false } = {}) => {
       for (const item of items) { liveItems.push(item); if (item.type === 'content') liveContent += item.text; else liveCalls.push(item.call); }
-      const text = liveContent + liveSplitter.preview();
+      const text = visibleText(liveItems, liveContent, liveSplitter, final);
       if (!text.startsWith(publishedContent)) {
         const committed = committedOutput();
         if (snapshotId === null || committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
@@ -472,7 +557,7 @@ export class NativeDirectProvider {
         await deliver({ content, response: { ...identity, thinkingLevel: observedThinking } });
         publishedContent = text;
       }
-      while (publishedCalls < liveCalls.length) {
+      while ((!deferCalls() || final) && publishedCalls < liveCalls.length) {
         if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
         const call = liveCalls[publishedCalls];
         await deliver({ call, response: { ...identity, thinkingLevel: observedThinking } });
@@ -483,7 +568,7 @@ export class NativeDirectProvider {
       if (images.some(image => image.url)) {
         phase = 'upload';
         images = await bounded(this.downloadImages(images, { signal: controller.signal, timeoutMs: Math.min(timeoutMs, 30000) }));
-        ({ messages, images } = buildCanonicalPrompt(body, images));
+        ({ messages, images } = buildCanonicalPrompt(promptBody, images));
         messages = appendRecovery(messages);
       }
       phase = 'auth';
@@ -507,35 +592,38 @@ export class NativeDirectProvider {
           ...(context.nativeDiagnostic ? { diagnostic: context.nativeDiagnostic } : {}) });
         iterator = turn.events[Symbol.asyncIterator]();
         try {
-      let cachedFallbackText = null, cachedFallbackRevision = -1, cachedFallbackResult = { kind: 'none' };
+      let cachedFallbackText = null, cachedFallbackRevision = -1, cachedFallbackComplete = null, cachedFallbackResult = { kind: 'none' };
       const probeFullRawText = () => {
-        if (cachedFallbackText === rawText && cachedFallbackRevision === revisionCount) return cachedFallbackResult;
+        if (cachedFallbackText === rawText && cachedFallbackRevision === revisionCount && cachedFallbackComplete === modelComplete) return cachedFallbackResult;
         cachedFallbackText = rawText;
         cachedFallbackRevision = revisionCount;
+        cachedFallbackComplete = modelComplete;
         if (!rawText.trim() || ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) {
           return (cachedFallbackResult = { kind: 'none' });
         }
         let probeItems;
+        let probeSuppressed = false;
         try {
           const probe = createToolCallSplitter({ policy });
-          probeItems = [...probe.push(rawText), ...probe.flush()];
+          probeItems = [...probe.push(rawText), ...probe.flush({ interrupted: !modelComplete })];
+          probeSuppressed = probe.suppressed;
         } catch (probeError) {
           if (probeError?.code === 'TRUNCATED_TOOL_CALL') return (cachedFallbackResult = { kind: 'streaming_tool' });
           if (TOOL_ERRORS.has(probeError?.code)) return (cachedFallbackResult = { kind: 'closed_tool_error', error: probeError });
           return (cachedFallbackResult = { kind: 'none' });
         }
-        if (liveCalls.length > 0) return (cachedFallbackResult = { kind: 'none' });
+        if (liveCalls.length > 0) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
         try {
           const probeCalls = probeItems.filter(it => it.type === 'call').map(it => it.call);
           let probeContent = probeItems.filter(it => it.type === 'content').map(it => it.text).join('');
-          if (!outputShape.nativeStructuredOutputPresent && softErrorReason(probeContent, body, probeCalls.length)) return (cachedFallbackResult = { kind: 'none' });
-          if (body.parallel_tool_calls === false && probeCalls.length > 1) return (cachedFallbackResult = { kind: 'none' });
+          if (!outputShape.nativeStructuredOutputPresent && softErrorReason(probeContent, body, probeCalls.length)) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
+          if (body.parallel_tool_calls === false && probeCalls.length > 1) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
           validateToolCompletion(probeCalls, policy);
-          if (!probeCalls.length && !probeContent.trim()) return (cachedFallbackResult = { kind: 'none' });
+          if (!probeCalls.length && !probeContent.trim()) return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
           if (body.response_format && !probeCalls.length) probeContent = validateStructuredOutputText(probeContent, body.response_format);
-          return (cachedFallbackResult = { kind: 'clean_output', hasCalls: probeCalls.length > 0, content: probeContent, calls: probeCalls, items: probeItems });
+          return (cachedFallbackResult = { kind: 'clean_output', hasCalls: probeCalls.length > 0, suppressed: probeSuppressed, content: probeContent, calls: probeCalls, items: probeItems });
         } catch {
-          return (cachedFallbackResult = { kind: 'none' });
+          return (cachedFallbackResult = { kind: 'none', suppressed: probeSuppressed });
         }
       };
       // O(1) incremental idle classification for streaming turns via liveSplitter.state;
@@ -697,9 +785,6 @@ export class NativeDirectProvider {
             if (!Number.isSafeInteger(info.thinkingLevel) || info.thinkingLevel < 0 || info.thinkingLevel > 4) fail('INVALID_NATIVE_THINKING_LEVEL');
             observedThinking = info.thinkingLevel;
           }
-          const wasComplete = modelComplete;
-          modelComplete ||= info.completed;
-          if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
           // Stop as soon as a wrong model is proven; do not pay for a full
           // downgraded answer that this gateway can never return as success.
           if (downgrade) {
@@ -709,6 +794,7 @@ export class NativeDirectProvider {
           }
           if (outputShape.nativeRefusalPresent) fail('NATIVE_RESPONSE_REFUSED', 422);
           let textProgressed = false;
+          let rebased = false;
           if (info.text !== null) {
             const id = info.responseId || null;
             if (this.allowTextSnapshotReplacement && !id) fail('INVALID_NATIVE_RESPONSE');
@@ -721,11 +807,14 @@ export class NativeDirectProvider {
                 phase: 'decode', nonMonotonicSite: 'snapshot_identity', sameResponseIdentity: false,
                 snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
                 snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
-              if (incremental) {
-                if (committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+              if (incremental && (committed.publishedBytes || committed.toolCallCount)) {
+                if (!tryRebaseLive(info.text)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
                   phase: 'decode', nonMonotonicSite: 'snapshot_stream', sameResponseIdentity: true,
                   snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
                   snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
+                note('snapshot_rebase', { priorBytes: Buffer.byteLength(rawText), nextBytes: Buffer.byteLength(info.text) });
+                rebased = true;
+              } else if (incremental) {
                 if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
                 liveSplitter = createToolCallSplitter({ policy }); liveItems = []; liveContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
               }
@@ -749,6 +838,12 @@ export class NativeDirectProvider {
           } else if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
             fail('INVALID_NATIVE_RESPONSE');
           }
+          // Completion evidence applies ONLY after frame identity and monotonicity checks succeed.
+          if (!textProgressed) {
+            const wasComplete = modelComplete;
+            modelComplete ||= info.completed;
+            if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
+          }
           const frameThoughtBytes = info.outputShape?.nativeThoughtBytes ?? 0;
           if (textProgressed) {
             // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
@@ -770,30 +865,54 @@ export class NativeDirectProvider {
               allowThoughtRebase = false;
             }
           }
-          if (incremental && !liveToolError && modeMatches(observedMode) && attributionVerified() && liveSyncedLength < rawText.length) {
-            const delta = rawText.slice(liveSyncedLength);
-            liveSyncedLength = rawText.length;
-            try {
-              await publish(liveSplitter.push(delta));
-            } catch (splitError) {
-              // Defer recoverable tool-protocol errors briefly until stream completion so
-              // upstream completion/downgrade/refusal evidence is fully verified and
-              // automatic tool_protocol recovery (or same-ID revision) can run cleanly.
-              if (!sinkFailed && TOOL_ERRORS.has(splitError?.code)) {
-                liveToolError = splitError;
-                liveToolErrorTailStart = Number.isInteger(splitError.postFenceOffset) ? splitError.postFenceOffset : rawText.length;
-                liveToolErrorDeadline = Date.now() + postToolErrorIdleMs;
-              } else {
-                throw splitError;
+          if (incremental && !liveToolError && modeMatches(observedMode) && attributionVerified() && (rebased || liveSyncedLength < rawText.length)) {
+            if (rebased) {
+              await publish([]);
+            } else {
+              const delta = rawText.slice(liveSyncedLength);
+              liveSyncedLength = rawText.length;
+              try {
+                await publish(liveSplitter.push(delta));
+              } catch (splitError) {
+                // Defer recoverable tool-protocol errors briefly until stream completion so
+                // upstream completion/downgrade/refusal evidence is fully verified and
+                // automatic tool_protocol recovery (or same-ID revision) can run cleanly.
+                if (!sinkFailed && TOOL_ERRORS.has(splitError?.code)) {
+                  liveToolError = splitError;
+                  liveToolErrorTailStart = Number.isInteger(splitError.postFenceOffset) ? splitError.postFenceOffset : rawText.length;
+                  liveToolErrorDeadline = Date.now() + postToolErrorIdleMs;
+                } else {
+                  throw splitError;
+                }
               }
             }
-            // Once valid tool_call(s) have been parsed and the model begins hallucinating
+            // Once valid output or tool_call(s) have been parsed and the model begins hallucinating
             // a fake [Caller tool result], stop upstream immediately instead of waiting
             // minutes for the model to finish generating discarded text.
-            if (!liveToolError && liveSplitter.suppressed && liveCalls.length > 0 && !downgrade && !outputShape.nativeRefusalPresent) {
+            if (!liveToolError && liveSplitter.suppressed && (liveCalls.length > 0 || liveContent.trim().length > 0) && !downgrade && !outputShape.nativeRefusalPresent) {
               note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
               try { turn?.cancel(); } catch {}
-              readExit = 'suppressed_after_valid_call';
+              readExit = liveCalls.length > 0 ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+              ended = true;
+              modelComplete = true;
+              httpStatus = httpStatus ?? 200;
+              grpc = grpc ?? 0;
+              break;
+            }
+          }
+          if (!incremental && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+            const snap = probeFullRawText();
+            if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
+              liveToolError = snap.error;
+              note('early_stop_post_tool_error', { code: liveToolError.code, bytes: Buffer.byteLength(rawText) });
+              try { turn?.cancel(); } catch {}
+              readExit = 'deferred_tool_error';
+              break;
+            }
+            if (snap.suppressed) {
+              note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
+              try { turn?.cancel(); } catch {}
+              readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
               ended = true;
               modelComplete = true;
               httpStatus = httpStatus ?? 200;
@@ -875,7 +994,7 @@ export class NativeDirectProvider {
           liveSyncedLength = rawText.length;
           await publish(liveSplitter.push(delta));
         }
-        await publish(liveSplitter.flush());
+        await publish(liveSplitter.flush(), { final: true });
         items = liveItems;
       }
       else { const splitter = createToolCallSplitter({ policy }); items = [...splitter.push(rawText), ...splitter.flush()]; }
@@ -903,7 +1022,7 @@ export class NativeDirectProvider {
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
-      if (!incremental) await deliverNonIncremental(items, content, calls);
+      if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
       note('provider_success');
       return result;
     } catch (error) {
@@ -911,14 +1030,27 @@ export class NativeDirectProvider {
       const upstreamIdleMs = timeoutSource && lastUpstreamEventAt !== null
         ? Math.round(performance.now() - lastUpstreamEventAt) : null;
       const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
-      // Recovery replaces the entire undispatched attempt. Flushing here would
-      // send a buffered call to the client before the gateway could retry.
-      if ((context.outputMode !== 'stream' || !isHardStreamInterruption(error)) && !isHeldOutputTimeout(timeoutSource) && incremental && !liveToolError && modeVerified && !sinkFailed) {
-        try { await publish(liveSplitter.flush()); }
+      // Only an accepted snapshot may authorize releasing held tool calls; a rejected
+      // frame (wrong identity or failed rebase) must never promote old draft calls.
+      const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
+      // A hard interruption or held-output retry may never dispatch an unpublished call.
+      const canFlush = (context.outputMode !== 'stream' || !isHardStreamInterruption(error)) && !isHeldOutputTimeout(timeoutSource);
+      const releaseHeld = canFlush && snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
+      if (canFlush && incremental && !liveToolError && modeVerified && !sinkFailed) {
+        try { await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld }); }
         catch (flushError) {
           if (sinkFailed) error = flushError;
+          else if (releaseHeld && deferCalls()) {
+            try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+          }
           /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
         }
+      }
+      // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
+      // earlier validated calls from the same accepted snapshot eligible for salvage.
+      if (canFlush && deferCalls() && modeVerified && !sinkFailed && snapshotAccepted && publishedCalls < liveCalls.length &&
+          (TOOL_ERRORS.has(error?.code) || releaseHeld)) {
+        try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
       }
       if (incremental && error?.postToolIdleStall && publishedCalls === 0) delete error.postToolIdleStall;
       if (incremental && error?.postOutputIdleStall && !publishedContent.trim().length) delete error.postOutputIdleStall;

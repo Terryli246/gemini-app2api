@@ -1,6 +1,6 @@
 {
   "name": "gemini-app2api",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "description": "Zero-dependency native Gemini HTTP/2 gateway & in-process Pi extension (pi-gemini-app) with OpenAI compatibility, caller-validated tools, multi-account pooling, and operations console.",
   "private": true,
   "repository": {
@@ -101,8 +101,11 @@
     "build:opencode-package": "node scripts/build-opencode-package.mjs",
     "test:opencode-package": "node scripts/check-opencode-package.mjs",
     "publish:opencode": "node scripts/build-opencode-package.mjs --clean --out .opencode-package-build/package && npm publish .opencode-package-build/package --access public",
-    "publish:extensions": "npm run publish:pi && npm run publish:openclaw && npm run publish:mcp && npm run publish:opencode",
-    "test:release": "node scripts/check-release.mjs && node scripts/check-pi-package.mjs && node scripts/check-openclaw-package.mjs && node scripts/check-mcp-package.mjs && node scripts/check-opencode-package.mjs",
+    "build:cli-package": "node scripts/build-cli-package.mjs",
+    "test:cli-package": "node scripts/check-cli-package.mjs",
+    "publish:cli": "node scripts/build-cli-package.mjs --clean --out .cli-package-build/package && npm publish .cli-package-build/package --access public",
+    "publish:extensions": "npm run publish:pi && npm run publish:openclaw && npm run publish:mcp && npm run publish:opencode && npm run publish:cli",
+    "test:release": "node scripts/check-release.mjs && node scripts/check-pi-package.mjs && node scripts/check-openclaw-package.mjs && node scripts/check-mcp-package.mjs && node scripts/check-opencode-package.mjs && node scripts/check-cli-package.mjs",
     "test:python": "node scripts/sdk-smoke.mjs",
     "test:docker": "node scripts/docker-smoke.mjs",
     "test:prerelease": "node scripts/verify-offline-product-runner.mjs && npm run test:current-contract && npm run test:product && npm run test:browser && npm run test:python && docker build -t gemini-app2api-smoke . && npm run test:docker && npm run test:release",

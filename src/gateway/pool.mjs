@@ -4,7 +4,7 @@ import { normalizeRoutingAccountIds } from './routing-policy.mjs';
 import { isExplicitQuotaFailure } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind, isHeldOutputTimeout } from './automatic-recovery.mjs';
-import { ACCOUNT_MODELS, isProviderRejection } from "./provider-state.mjs";
+import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed } from "./provider-state.mjs";
 import { canonicalModel } from "../openai-contract.mjs";
 import { ModelTelemetry } from "./model-telemetry.mjs";
 const keyOf = (owner, id) => crypto.createHash("sha256").update(owner + "\0" + id).digest("hex");
@@ -149,10 +149,10 @@ export class AccountPool {
   available(model = "gemini-neon") {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
-    return this.#readyAccounts().filter(a => this.stats(a.id).inFlight < 2);
+    return this.#readyAccounts(model).filter(a => this.stats(a.id).inFlight < 2);
   }
-  #readyAccounts() {
-    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready");
+  #readyAccounts(model) {
+    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready" && modelRoutingAllowed(a, model));
   }
   #waitForCapacity(ms, signal) {
     return new Promise(resolve => {
@@ -173,12 +173,16 @@ export class AccountPool {
       const stat = this.stats(a.id);
       // Historical provider rejections remain evidence, never an admission block.
       const states = Object.fromEntries(ACCOUNT_MODELS.map(model => [model, a.modelStates?.[model] ?? { state: "unverified", checkedAt: null, mode: null, errorCode: null }]));
-      const eligible = this.routingAllowed(a.id) && a.enabled && a.status === "ready" && stat.inFlight < 2;
+      const baseEligible = this.routingAllowed(a.id) && a.enabled && a.status === "ready" && stat.inFlight < 2;
+      const byModel = Object.fromEntries(ACCOUNT_MODELS.map(model => [model, baseEligible && modelRoutingAllowed(a, model)]));
+      const planExcludedModels = ACCOUNT_MODELS.filter(model => !modelRoutingAllowed(a, model));
+      const eligible = ACCOUNT_MODELS.some(model => byModel[model]);
       return {
         ...a, ...stat,
         routingAllowed: this.routingAllowed(a.id),
         routingExclusionReason: this.routingAllowed(a.id) ? null : 'DEPLOYMENT_ACCOUNT_ALLOWLIST',
-        routingEligibilityByModel: Object.fromEntries(ACCOUNT_MODELS.map(model => [model, eligible])),
+        routingEligibilityByModel: byModel,
+        planExcludedModels,
         modelStates: states, modelTelemetry: this.#telemetry.account(a.id), routingEligible: eligible,
       };
     });
@@ -266,7 +270,7 @@ export class AccountPool {
       const account = this.accounts.get(boundAccountId);
       if (account && !account.enabled) throw fault("ACCOUNT_DISABLED", 503);
       if (!account || account.status !== "ready" || account.authenticationStatus !== "signed_in" ||
-          !this.routingAllowed(account.id) || this.stats(account.id).inFlight >= 2) {
+          !this.routingAllowed(account.id) || !modelRoutingAllowed(account, model) || this.stats(account.id).inFlight >= 2) {
         throw fault("ACCOUNT_UNAVAILABLE", 503);
       }
       return [account];
@@ -287,7 +291,7 @@ export class AccountPool {
         if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
         let choices = available().filter(a => !tried.has(a.id));
         let waitedForCapacity = false;
-        while (boundAccountId === null && attempt === 0 && accountWaitMs > 0 && !choices.length && this.#readyAccounts().length) {
+        while (boundAccountId === null && attempt === 0 && accountWaitMs > 0 && !choices.length && this.#readyAccounts(model).length) {
           const remaining = Math.ceil(capacityDeadline - performance.now());
           const released = remaining > 0 && await this.#waitForCapacity(remaining, signal);
           if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);

@@ -6,7 +6,7 @@ import {
   refreshNativeCredential as defaultRefreshNativeCredential,
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
-import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
@@ -410,7 +410,8 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
     startLoopbackLogin = defaultStartLoopbackLogin,
     refreshNativeCredential = defaultRefreshNativeCredential,
     acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
-    fetchGoogleUsageInfo = defaultFetchGoogleUsageInfo,
+    fetchGoogleSubscription,
+    fetchGoogleUsageInfo,
     decodeSubscription = defaultDecodeSubscription,
     identifyGoogleAccount = defaultIdentifyGoogleAccount,
     defaultProfile = DEFAULT_OAUTH_PROFILE,
@@ -421,6 +422,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
     maxBodyBytes = MAX_BRIDGE_BODY_BYTES,
     maxTotalBodyBytes = Math.max(maxBodyBytes, MAX_BRIDGE_TOTAL_BODY_BYTES),
   } = deps;
+  const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
 
   return {
     id: OPENCODE_V2_PLUGIN_ID,
@@ -446,7 +448,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
 
       async function detectSubscriptionTier(accessToken, { signal } = {}) {
         try {
-          const { payload } = await fetchGoogleUsageInfo(accessToken, { signal, timeoutMs: 8000 });
+          const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
           const sub = decodeSubscription(payload);
           return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
         } catch {
@@ -461,6 +463,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
         } catch {
           return undefined;
         }
+      }
+
+      function verifiedMetaTier(metadata) {
+        return metadata?.tierRpc === 'GetUserStatus' && typeof metadata?.tier === 'string' && metadata.tier
+          ? metadata.tier
+          : null;
       }
 
       // Pure credential builder — NEVER mutates activeTier/tierState directly, because the login or
@@ -485,15 +493,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
           detectAccountId(scoped.accessToken),
         ]);
         const refresh = scoped.refreshToken || tokens.refreshToken;
-        const resolvedTier = tier !== 'unknown'
-          ? tier
-          : typeof previousMetadata?.tier === 'string' && previousMetadata.tier
-            ? previousMetadata.tier
-            : 'unknown';
+        const priorTier = verifiedMetaTier(previousMetadata);
+        const resolvedTier = tier !== 'unknown' ? tier : (priorTier || 'unknown');
         const resolvedEmail = accountId || (typeof previousMetadata?.email === 'string' ? previousMetadata.email : undefined);
         const metadata = {
           ...(resolvedEmail ? { email: resolvedEmail } : {}),
-          ...(resolvedTier !== 'unknown' ? { tier: resolvedTier } : {}),
+          ...(resolvedTier !== 'unknown' ? { tier: resolvedTier, tierRpc: 'GetUserStatus' } : {}),
         };
         return {
           type: 'oauth',
@@ -563,9 +568,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               tierState = { identity: null, tier: 'unknown' };
               accountEpoch++;
             }
-            const metaTier = typeof snap.cred.metadata?.tier === 'string' && snap.cred.metadata.tier
-              ? snap.cred.metadata.tier
-              : null;
+            const metaTier = verifiedMetaTier(snap.cred.metadata);
             if (metaTier) {
               activeTier = metaTier;
               tierState = { identity: snap.cred.refresh, tier: metaTier };
@@ -678,7 +681,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
         }
         const activeEpoch = accountEpoch;
         const startGen = switchGeneration;
-        const metaTier = typeof cred.metadata?.tier === 'string' ? cred.metadata.tier : null;
+        const metaTier = verifiedMetaTier(cred.metadata);
 
         if (!forceRefresh) {
           const useForced =
@@ -863,16 +866,15 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
                 detectSubscriptionTier(refreshed.accessToken, { signal: eventAbort.signal }),
                 detectAccountId(refreshed.accessToken),
               ]);
-              const resolvedTier = tier !== 'unknown'
-                ? tier
-                : typeof credential?.metadata?.tier === 'string' && credential.metadata.tier
-                  ? credential.metadata.tier
-                  : 'unknown';
+              const priorTier = verifiedMetaTier(credential?.metadata);
+              const resolvedTier = tier !== 'unknown' ? tier : (priorTier || 'unknown');
               const resolvedEmail = accountId || (typeof credential?.metadata?.email === 'string' ? credential.metadata.email : undefined);
+              const { tier: _oldTier, tierRpc: _oldRpc, ...restMeta } =
+                credential?.metadata && typeof credential.metadata === 'object' ? credential.metadata : {};
               const metadata = {
-                ...(credential?.metadata && typeof credential.metadata === 'object' ? credential.metadata : {}),
+                ...restMeta,
                 ...(resolvedEmail ? { email: resolvedEmail } : {}),
-                ...(resolvedTier !== 'unknown' ? { tier: resolvedTier } : {}),
+                ...(resolvedTier !== 'unknown' ? { tier: resolvedTier, tierRpc: 'GetUserStatus' } : {}),
               };
               const nextRefresh = refreshed.refreshToken || credential.refresh;
               // Do NOT mutate activeTier/tierState here: credential may be a secondary account.

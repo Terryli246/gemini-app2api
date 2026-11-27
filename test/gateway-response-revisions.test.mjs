@@ -111,30 +111,123 @@ test('both APIs JSON/SSE replace a held same-ID text draft with the final call i
   assert.equal(attempts, 4);
 });
 
-for (const route of ['chat/completions', 'responses']) test(`${route}: a committed validated tool call survives a later rewrite and never triggers another generation`, async t => {
+for (const route of ['chat/completions', 'responses']) test(`${route}: deferred draft tool call revised under same response ID delivers only the final call cleanly`, async t => {
   const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close); let attempts = 0;
-  // The trailing newline closes the fence line, so the splitter commits and publishes the first call before the rewrite arrives.
-  f.app.provider.openTurn = () => { attempts++; return turn([snapshot(call('already delivered') + '\n'), snapshot(call('replacement'), { complete: true }), end]); };
+  f.app.provider.openTurn = () => { attempts++; return turn([snapshot(call('draft call') + '\n'), snapshot(call('replacement'), { complete: true }), end]); };
   const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
   const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
-  const wire = await response.text(); assert.match(wire, /already delivered/); assert.doesNotMatch(wire, /replacement|synthetic-private-response-id/);
+  const wire = await response.text(); assert.match(wire, /replacement/); assert.doesNotMatch(wire, /draft call|synthetic-private-response-id/);
+  const events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  if (route === 'responses') {
+    const terminal = events.find(e => e.type === 'response.completed');
+    assert.ok(terminal); assert.equal(terminal.incomplete, undefined); assert.equal(terminal.response.status, 'completed');
+    assert.equal(terminal.response.error, null);
+    const calls = terminal.response.output.filter(x => x.type === 'function_call'); assert.equal(calls.length, 1);
+    assert.equal(calls[0].arguments, '{"key":"replacement"}');
+    assert.ok(events.some(e => e.type === 'response.function_call_arguments.done'));
+  } else {
+    const terminal = events.find(e => e.choices?.[0]?.finish_reason === 'tool_calls');
+    assert.ok(terminal); assert.equal(terminal.incomplete, undefined); assert.match(wire, /\[DONE\]/);
+    const calls = events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []);
+    assert.equal(calls.length, 1); assert.equal(calls[0].function.arguments, '{"key":"replacement"}');
+  }
+  assert.equal(attempts, 1); const row = f.app.overview().requests[0];
+  assert.equal(row.outputIncomplete, undefined); assert.equal(row.providerAttempts, 1); assert.equal(row.toolCalls, 1);
+  assert.equal(row.nativeResponseRevisions, 1);
+});
+
+for (const route of ['chat/completions', 'responses']) test(`${route}: revising already-published >2KB prose still fails closed with NON_MONOTONIC_NATIVE_RESPONSE`, async t => {
+  const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close); let attempts = 0;
+  const publishedProse = 'Published prose sentence.\n'.repeat(100);
+  f.app.provider.openTurn = () => { attempts++; return turn([snapshot(publishedProse), snapshot('Completely different rewrite.\n' + publishedProse, { complete: true }), end]); };
+  const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
+  const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
+  const wire = await response.text(); assert.match(wire, /Published prose sentence/); assert.doesNotMatch(wire, /Completely different rewrite/);
   const events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
   if (route === 'responses') {
     const terminal = events.at(-1);
-    assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.status, 'failed');
-    assert.equal(terminal.response.error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
-    const calls = terminal.response.output.filter(x => x.type === 'function_call'); assert.equal(calls.length, 1);
-    assert.equal(calls[0].arguments, '{"key":"already delivered"}');
-    assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
+    assert.equal(terminal.type, 'response.failed'); assert.equal(terminal.response.error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
   } else {
     assert.equal(events.at(-1).error.code, 'NON_MONOTONIC_NATIVE_RESPONSE');
-    assert.doesNotMatch(wire, /\[DONE\]|"finish_reason":"tool_calls"/);
-    assert.equal(events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []).length, 1);
+    assert.doesNotMatch(wire, /\[DONE\]/);
   }
   assert.equal(attempts, 1); const row = f.app.overview().requests[0];
-  assert.equal(row.outputIncomplete, true); assert.equal(row.providerAttempts, 1); assert.equal(row.toolCalls, 1);
-  assert.equal(row.nativeEvidence.nonMonotonicSite, 'snapshot_stream');
-  // A validated call is data for the caller, not evidence of gateway execution.
+  assert.equal(row.outputIncomplete, true); assert.equal(row.nativeEvidence.nonMonotonicSite, 'snapshot_stream');
+});
+
+for (const route of ['chat/completions', 'responses']) test(`${route}: rejected complete=true snapshot never releases retracted old held draft calls (#11)`, async t => {
+  const publishedProse = 'Published prose sentence.\n'.repeat(100);
+  for (const [secondId, expectedCode] of [[privateId, 'NON_MONOTONIC_NATIVE_RESPONSE'], ['other-response-id', 'INVALID_NATIVE_RESPONSE']]) {
+    const f = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f.close);
+    f.app.provider.openTurn = () => turn([
+      snapshot(publishedProse + call('retracted draft') + '\n', { id: privateId, complete: false }),
+      snapshot('Completely different final answer with no calls.', { id: secondId, complete: true }),
+      end,
+    ]);
+    const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
+    const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
+    const wire = await response.text();
+    assert.doesNotMatch(wire, /retracted draft|fixture_lookup/);
+    const events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+    if (route === 'responses') {
+      const terminal = events.at(-1);
+      assert.equal(terminal.type, 'response.failed');
+      assert.equal(terminal.response.error.code, expectedCode);
+      assert.equal(terminal.response.output.filter(x => x.type === 'function_call').length, 0);
+    } else {
+      assert.equal(events.at(-1).error.code, expectedCode);
+      assert.doesNotMatch(wire, /\[DONE\]/);
+      assert.equal(events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []).length, 0);
+    }
+  }
+});
+
+for (const route of ['chat/completions', 'responses']) test(`${route}: reset and timeout never release held draft calls, and a temporary broken draft can rebase to a final call (#11)`, async t => {
+  const badCall = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":"line1\nline2"}}\n```\n';
+  for (const [completeFlag, errCode, errStatus] of [[true, 'NATIVE_STREAM_RESET', 502], [false, 'NATIVE_TURN_TIMEOUT', 504]]) {
+    const f = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f.close);
+    f.app.provider.openTurn = () => turn([
+      snapshot(call('callA') + '\n', { complete: false }),
+      snapshot(call('callA') + '\n' + badCall, { complete: completeFlag }),
+      Object.assign(new Error(errCode), { code: errCode, status: errStatus }),
+    ]);
+    const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
+    const response = await f.api('/v1/' + route, { method: 'POST', body });
+    assert.equal(response.status, route === 'responses' ? 400 : 422);
+    const wire = await response.text();
+    assert.doesNotMatch(wire, /callA|fixture_lookup/);
+    const { error } = JSON.parse(wire);
+    assert.equal(error.code, 'GENERATION_FAILED');
+    assert.equal(error.upstream_code, errCode);
+    assert.equal(f.app.overview().requests[0].providerAttempts, 1);
+  }
+
+  // Same-id temporary broken draft inside held call after >2KB prose recovers on Frame 3 final call.
+  const prose = 'Published prose sentence.\n'.repeat(100);
+  const f3 = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f3.close);
+  f3.app.provider.openTurn = () => turn([
+    snapshot(prose + call('draft') + '\n', { complete: false }),
+    snapshot(prose + badCall, { complete: false }),
+    snapshot(prose + call('final') + '\n', { complete: true }),
+    end,
+  ]);
+  const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
+  const r3 = await f3.api('/v1/' + route, { method: 'POST', body }); assert.equal(r3.status, 200);
+  const wire3 = await r3.text();
+  assert.match(wire3, /final/);
+  assert.doesNotMatch(wire3, /"key":"draft"/);
+  const evs3 = wire3.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  if (route === 'responses') {
+    const terminal = evs3.find(e => e.type === 'response.completed');
+    assert.ok(terminal); assert.equal(terminal.incomplete, undefined);
+    const fnCalls = terminal.response.output.filter(x => x.type === 'function_call');
+    assert.equal(fnCalls.length, 1); assert.equal(fnCalls[0].arguments, '{"key":"final"}');
+  } else {
+    const terminal = evs3.find(e => e.choices?.[0]?.finish_reason === 'tool_calls');
+    assert.ok(terminal); assert.equal(terminal.incomplete, undefined);
+    const fnCalls = evs3.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []);
+    assert.equal(fnCalls.length, 1); assert.equal(fnCalls[0].function.arguments, '{"key":"final"}');
+  }
 });
 
 test('revision diagnostics expose only bounded counts and identity-checked state', async () => {

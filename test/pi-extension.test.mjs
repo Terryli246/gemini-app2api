@@ -193,7 +193,7 @@ test('OAuth SSH manual callback paste races loopback server, validates state, ex
       assert.equal(accessToken, 'scoped-robin-access-token');
       throw Object.assign(new Error('Transient ToS error'), { code: 'TOS_PRECONDITION_REQUIRED' });
     },
-    fetchGoogleUsageInfo: async () => ({ payload: v(2, 2) }),
+    fetchGoogleSubscription: async () => ({ payload: v(21, 2) }),
   });
 
   const before = Date.now();
@@ -254,7 +254,7 @@ test('OAuth local HTTP loopback callback wins race, aborts manual prompt, and re
       expiresInSeconds: 1800,
     }),
     acceptGoogleMainTerms: async () => ({ status: 'accepted' }),
-    fetchGoogleUsageInfo: async () => ({ payload: v(2, 2) }),
+    fetchGoogleSubscription: async () => ({ payload: v(21, 2) }),
   });
 
   let authUrl;
@@ -410,7 +410,7 @@ test('OAuth login propagates non-TOS auth errors during terms verification', asy
     acceptGoogleMainTerms: async () => {
       throw Object.assign(new Error('Permission denied'), { code: 'NATIVE_PERMISSION_OR_AUTH' });
     },
-    fetchGoogleUsageInfo: async () => ({ payload: v(2, 2) }),
+    fetchGoogleSubscription: async () => ({ payload: v(21, 2) }),
   });
 
   let authUrl;
@@ -1648,7 +1648,7 @@ test('gemini-auto streams with smartModelSelection=true, omits mode/thinking wir
   assert.equal(recovered.content[0].text, 'Auto recovered');
 });
 
-test('auth.login and auth.refresh detect subscriptionTier via GetUsageInfo with non-fatal fallback', async () => {
+test('auth.login and auth.refresh detect subscriptionTier via GetUserStatus with non-fatal fallback', async () => {
   const notifications = [];
   let currentTierWire = 1; // free
   let failUsage = false;
@@ -1671,10 +1671,10 @@ test('auth.login and auth.refresh detect subscriptionTier via GetUsageInfo with 
       expiresInSeconds: 3600,
     }),
     acceptGoogleMainTerms: async () => ({ status: 'accepted' }),
-    fetchGoogleUsageInfo: async (token) => {
+    fetchGoogleSubscription: async (token) => {
       assert.equal(token, 'scoped-tier-token');
-      if (failUsage) throw Object.assign(new Error('Usage unavailable'), { code: 'QUOTA_TIMEOUT' });
-      return { payload: v(2, currentTierWire) };
+      if (failUsage) throw Object.assign(new Error('Subscription unavailable'), { code: 'SUBSCRIPTION_TIMEOUT' });
+      return { payload: v(21, currentTierWire) };
     },
   });
 
@@ -1698,17 +1698,28 @@ test('auth.login and auth.refresh detect subscriptionTier via GetUsageInfo with 
 
   const freeCred = await loginPromise;
   assert.equal(freeCred.subscriptionTier, 'free');
+  assert.equal(freeCred.subscriptionRpc, 'GetUserStatus');
   assert.ok(notifications.some((e) => e.type === 'progress' && e.message.includes('Free account (gemini-auto enabled)')));
 
   // Refresh upgrades detected tier to pro
   currentTierWire = 2;
   const proCred = await auth.refresh(freeCred, new AbortController().signal);
   assert.equal(proCred.subscriptionTier, 'pro');
+  assert.equal(proCred.subscriptionRpc, 'GetUserStatus');
 
-  // Refresh outage preserves prior subscriptionTier cleanly
+  // Refresh outage preserves prior GetUserStatus-verified subscriptionTier cleanly
   failUsage = true;
   const keptCred = await auth.refresh(proCred, new AbortController().signal);
   assert.equal(keptCred.subscriptionTier, 'pro');
+  assert.equal(keptCred.subscriptionRpc, 'GetUserStatus');
+
+  // Refresh outage drops legacy un-provenanced subscriptionTier (no subscriptionRpc)
+  const droppedLegacy = await auth.refresh(
+    { type: 'oauth', refresh: 'ref-tier', access: 'old', expires: 0, subscriptionTier: 'pro' },
+    new AbortController().signal,
+  );
+  assert.equal('subscriptionTier' in droppedLegacy, false);
+  assert.equal('subscriptionRpc' in droppedLegacy, false);
 
   // Login outage does not fail sign-in and omits unknown subscriptionTier
   let authUrl2;
@@ -1790,10 +1801,7 @@ test('/gemini-quota displays detected subscription tier header alongside usage r
   };
   let tierVarint = 1; // Free
   const buildUsage = () =>
-    Buffer.concat([
-      v(2, tierVarint),
-      m(3, m(2, Buffer.concat([floatField(2, 0.2), m(3, Buffer.from('5-hour limit'))]))),
-    ]);
+    m(3, m(2, Buffer.concat([floatField(2, 0.2), m(3, Buffer.from('5-hour limit'))])));
 
   registerGeminiAppExtension(
     { registerProvider: () => {}, registerCommand: (name, spec) => registeredCommands.set(name, spec) },
@@ -1801,6 +1809,7 @@ test('/gemini-quota displays detected subscription tier header alongside usage r
       createProvider: (def) => def,
       createAssistantMessageEventStream: () => new MockEventStream(),
       fetchGoogleUsageInfo: async () => ({ payload: buildUsage() }),
+      fetchGoogleSubscription: async () => ({ payload: v(21, tierVarint) }),
     },
   );
 
@@ -1977,4 +1986,198 @@ test('pi-gemini-app salvages valid Call #1 on Call #2 INVALID_TOOL_JSON and allo
   assert.equal(recovered.stopReason, 'toolUse');
   assert.match(seenPrompts[1], /encode all newlines.*\\n/i);
   assert.deepEqual(recovered.content.find((b) => b.type === 'toolCall')?.arguments, { key: 'ok' });
+});
+
+test('pi-gemini-app automatically recovers when model leads with hallucinated [Caller tool result] wire block (seen === 0)', async () => {
+  const model = { id: 'gemini-neon', provider: 'gemini-app', api: 'gemini-app-api' };
+  const toolContext = {
+    messages: [{ role: 'user', content: 'Continue task', timestamp: 1 }],
+    tools: [{ name: 'lookup', description: 'Lookup key', parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] } }],
+  };
+  const fakeLead = '[Caller tool result] {"tool_call_id":"call_4428ef6e09544348b0a1a5f4","content":"fake output"}';
+  const validCall = '```tool_call\n{"name":"lookup","arguments":{"key":"real"}}\n```\n';
+  let attempts = 0;
+  let cancelledFirst = false;
+  const handler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    openTurn: () => {
+      const idx = ++attempts;
+      if (idx === 1) {
+        return {
+          events: (async function* () {
+            yield { type: 'frame', bytes: buildNativeFrame(fakeLead.slice(0, 14), { complete: false }) };
+            yield { type: 'frame', bytes: buildNativeFrame(fakeLead, { complete: false }) };
+            await new Promise(() => {});
+          })(),
+          cancel() { cancelledFirst = true; },
+        };
+      }
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: buildNativeFrame(validCall, { complete: true }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+        cancel() {},
+      };
+    },
+  });
+  const msg = await handler.streamSimple(model, toolContext, { apiKey: 'fixture-token' }).result();
+  assert.equal(attempts, 2);
+  assert.equal(cancelledFirst, true, 'hallucinated leading caller tool result must early-stop upstream immediately');
+  assert.equal(msg.stopReason, 'toolUse');
+  const textOut = msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  assert.equal(textOut.includes('Caller tool result'), false);
+  assert.deepEqual(msg.content.find((b) => b.type === 'toolCall')?.arguments, { key: 'real' });
+});
+
+test('pi-gemini-app defers tool calls and rebases same-id snapshot revisions without failing or leaking draft calls (#11)', async () => {
+  const model = { id: 'gemini-neon', provider: 'gemini-app', api: 'gemini-app-api' };
+  const editTools = [{ name: 'edit', description: 'Edit file', parameters: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' } }, required: ['path', 'text'] } }];
+  const editContext = { messages: [{ role: 'user', content: 'Edit files', timestamp: 1 }], tools: editTools };
+  const editCall = (path, text) => '```tool_call\n' + JSON.stringify({ name: 'edit', arguments: { path, text } }) + '\n```\n';
+  const runFrames = async (frames) => {
+    let attempts = 0;
+    let cancelled = false;
+    const handler = createGeminiStreamHandler({
+      createAssistantMessageEventStream: () => new MockEventStream(),
+      ...systemHelpers,
+      openTurn: () => {
+        attempts++;
+        return {
+          events: (async function* () {
+            for (const [text, complete] of frames) yield { type: 'frame', bytes: buildNativeFrame(text, { complete }) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })(),
+          cancel() { cancelled = true; },
+        };
+      },
+    });
+    const result = await handler.streamSimple(model, editContext, { apiKey: 'fixture-token' }).result();
+    return { result, attempts, cancelled };
+  };
+  const callsOf = (result) => result.content.filter((b) => b.type === 'toolCall').map((b) => b.arguments);
+
+  // 1. Same-id draft -> final revision inside an already-parsed tool_call body delivers only the final call.
+  {
+    const { result, attempts } = await runFrames([
+      [editCall('a.ts', 'draft'), false],
+      [editCall('a.ts', 'draft') + '\n', false],
+      [editCall('a.ts', 'final'), false],
+      [editCall('a.ts', 'final'), true],
+    ]);
+    assert.equal(result.stopReason, 'toolUse', result.errorMessage);
+    assert.equal(attempts, 1);
+    assert.deepEqual(callsOf(result), [{ path: 'a.ts', text: 'final' }]);
+  }
+
+  // 2. Tail rewrite after multiple parsed calls keeps all calls cleanly.
+  {
+    const three = editCall('a.ts', '1') + '\n' + editCall('b.ts', '2') + '\n' + editCall('c.ts', '3') + '\n';
+    const { result } = await runFrames([
+      [three + 'STOPPING. Wait', false],
+      [three + 'Done, waiting for results.', false],
+      [three + 'Done, waiting for results.', true],
+    ]);
+    assert.equal(result.stopReason, 'toolUse', result.errorMessage);
+    assert.deepEqual(callsOf(result).map((c) => c.path), ['a.ts', 'b.ts', 'c.ts']);
+  }
+
+  // 3. Revision of a held call (or broken draft call) after >2KB of streamed prose rebases instead of failing.
+  {
+    const prose = 'Lorem ipsum dolor sit amet.\n'.repeat(120);
+    const { result } = await runFrames([
+      [prose + editCall('a.ts', 'draft'), false],
+      [prose + editCall('a.ts', 'final') + 'trailing', false],
+      [prose + editCall('a.ts', 'final'), true],
+    ]);
+    assert.equal(result.stopReason, 'toolUse', result.errorMessage);
+    assert.deepEqual(callsOf(result), [{ path: 'a.ts', text: 'final' }]);
+    const text = result.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    assert.ok(text.startsWith(prose));
+
+    const brokenDraft = await runFrames([
+      [prose + '```tool_call\nnot valid json\n```\n', false],
+      [prose + editCall('a.ts', 'repaired'), true],
+    ]);
+    assert.equal(brokenDraft.result.stopReason, 'toolUse', brokenDraft.result.errorMessage);
+    assert.deepEqual(callsOf(brokenDraft.result), [{ path: 'a.ts', text: 'repaired' }]);
+  }
+
+  // 4. Rebased snapshot ending with hallucinated [Caller tool result] still triggers early-stop and releases valid calls.
+  {
+    const prose = 'Lorem ipsum dolor sit amet.\n'.repeat(120);
+    let cancelled = false;
+    const handler = createGeminiStreamHandler({
+      createAssistantMessageEventStream: () => new MockEventStream(),
+      ...systemHelpers,
+      openTurn: () => ({
+        events: (async function* () {
+          yield { type: 'frame', bytes: buildNativeFrame(prose + editCall('a.ts', 'draft'), { complete: false }) };
+          yield { type: 'frame', bytes: buildNativeFrame(prose + editCall('a.ts', 'final') + '[Caller tool result] {"tool_call_id":"call_1"}\n', { complete: false }) };
+          await new Promise(() => {});
+        })(),
+        cancel() { cancelled = true; },
+      }),
+    });
+    const res = await handler.streamSimple(model, editContext, { apiKey: 'fixture-token' }).result();
+    assert.equal(cancelled, true);
+    assert.equal(res.stopReason, 'toolUse');
+    assert.deepEqual(callsOf(res), [{ path: 'a.ts', text: 'final' }]);
+  }
+
+  // 5. Revising already-shown >2KB prose still fails closed with NON_MONOTONIC_NATIVE_RESPONSE.
+  {
+    const prose = 'Lorem ipsum dolor sit amet.\n'.repeat(120);
+    const { result } = await runFrames([
+      [prose + 'tail\n', false],
+      ['Completely different answer.\n' + prose, true],
+    ]);
+    assert.equal(result.stopReason, 'error');
+    assert.match(result.errorMessage, /NON_MONOTONIC_NATIVE_RESPONSE/);
+  }
+});
+
+test('F5: hard NATIVE_TURN_TIMEOUT after >2KB prose preserves partial text and reports error instead of silent done/stop', async () => {
+  const model = { id: 'gemini-neon', provider: 'gemini-app', api: 'gemini-app-api' };
+  const context = { messages: [{ role: 'user', content: 'Write a long answer', timestamp: 1 }] };
+  const prose = 'Long streamed paragraph content. '.repeat(90); // > 2048 B
+
+  // 1. Hard deadline timeout (postOutputIdleStall NOT set, no tool calls) -> stopReason: 'error' + preserved partial text.
+  class HardTimeoutProvider {
+    async runTurn(_sessionId, _body, onDelta) {
+      await onDelta({ content: prose, response: { id: 'resp_hard_to', thinkingLevel: 2 } });
+      throw Object.assign(new Error('overall turn deadline'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 });
+    }
+  }
+  const hardHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    NativeDirectProvider: HardTimeoutProvider,
+  });
+  const hardEvents = [];
+  const hardStream = hardHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  for await (const ev of hardStream) hardEvents.push(ev);
+  const hardResult = await hardStream.result();
+  assert.equal(hardResult.stopReason, 'error');
+  assert.match(hardResult.errorMessage, /timed out|timeout|NATIVE_TURN_TIMEOUT/i);
+  assert.equal(hardEvents.at(-1).type, 'error');
+  const preserved = hardResult.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  assert.equal(preserved, prose);
+
+  // 2. Verified postOutputIdleStall timeout -> still finishes cleanly as stopReason: 'stop'.
+  class StallTimeoutProvider {
+    async runTurn(_sessionId, _body, onDelta) {
+      await onDelta({ content: prose, response: { id: 'resp_stall_to', thinkingLevel: 2 } });
+      throw Object.assign(new Error('idle stall'), { code: 'NATIVE_TURN_TIMEOUT', status: 504, postOutputIdleStall: true });
+    }
+  }
+  const stallHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    NativeDirectProvider: StallTimeoutProvider,
+  });
+  const stallResult = await stallHandler.streamSimple(model, context, { apiKey: 'fixture-token' }).result();
+  assert.equal(stallResult.stopReason, 'stop');
+  assert.equal(stallResult.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), prose);
 });
