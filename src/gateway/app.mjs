@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { TextDecoder } from "node:util";
 import * as protocol from "../native-provider.mjs";
+import { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
+import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
 import { Accounts } from "./accounts.mjs";
@@ -16,7 +18,7 @@ import { RequestResumption } from './request-resumption.mjs';
 import { QuotaRefreshJobs } from './quota-refresh-jobs.mjs';
 import { NativeDiagnostic, observeNative } from './native-diagnostic.mjs';
 import { createResponseDelivery } from './response-delivery.mjs';
-import { measurePromptImagePayload } from '../openai-usage.mjs';
+import { isHeldOutputTimeout } from './automatic-recovery.mjs';
 import {
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
   buildMcpToolDefinitions,
@@ -198,6 +200,9 @@ function isInternalProbeHost(parsedHost, customProbeHosts = []) {
 const NO_OUTPUT_FAILURES = new Set(['NATIVE_STREAM_CLOSED_EARLY', 'NATIVE_TURN_TIMEOUT',
   'NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED',
   'INCOMPLETE_NATIVE_RESPONSE', 'EMPTY_NATIVE_RESPONSE']);
+const HELD_OUTPUT_IDLE_MS = 45_000;
+const POST_TOOL_IDLE_MS = 90_000;
+const ACCOUNT_WAIT_MS = 15_000;
 export function errorPayload(error) {
   const code =
     typeof error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(error.code)
@@ -210,7 +215,7 @@ export function errorPayload(error) {
   const previousRequestId = typeof error?.previousRequestId === "string" && /^req_[A-Za-z0-9_-]{1,80}$/.test(error.previousRequestId) ? error.previousRequestId : null;
   const toolReason = error?.nativeEvidence?.toolProtocolReason ?? error?.toolProtocolReason;
   const toolProtocolReason = (code === 'MALFORMED_TOOL_CALL' || previousCode === 'MALFORMED_TOOL_CALL') &&
-    ['opening_fence', 'closing_fence'].includes(toolReason) ? toolReason : null;
+    ['opening_fence', 'closing_fence', 'hallucinated_caller_result'].includes(toolReason) ? toolReason : null;
   const terminal = code === 'GENERATION_FAILED' && error?.terminalNoOutput === true;
   const param =
     typeof error?.param === "string" &&
@@ -220,6 +225,7 @@ export function errorPayload(error) {
   return {
     error: {
       message: terminal ? 'Generation ended without output. Gateway recovery is exhausted; this turn has failed.'
+        : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
         : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
@@ -248,7 +254,7 @@ function json(res, value, status = 200) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(value));
 }
-async function readJson(req, limit, { distinguishNonObject = false } = {}) {
+async function readJson(req, limit, { distinguishNonObject = false, budget = null } = {}) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? ""))
     throw fault("JSON_CONTENT_TYPE_REQUIRED", 415);
   const chunks = [];
@@ -258,6 +264,10 @@ async function readJson(req, limit, { distinguishNonObject = false } = {}) {
     if (length > limit) {
       req.resume();
       throw fault("REQUEST_TOO_LARGE", 413);
+    }
+    if (budget && !budget.reserve(chunk.length)) {
+      req.resume();
+      throw fault("GATEWAY_BUSY", 429);
     }
     chunks.push(chunk);
   }
@@ -274,10 +284,8 @@ async function readJson(req, limit, { distinguishNonObject = false } = {}) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw fault(distinguishNonObject ? "INVALID_REQUEST" : "INVALID_JSON");
   }
-  // Two different measurements. The usage estimator works in characters; an
-  // operator-facing byte limit must compare UTF-8 bytes, otherwise non-ASCII input
+  // An operator-facing byte limit must compare UTF-8 bytes, otherwise non-ASCII input
   // is undercounted by up to 3x. `length` is the raw received body byte count.
-  Object.defineProperty(value, "__promptChars", { value: text.length, enumerable: false });
   Object.defineProperty(value, "__promptBytes", { value: length, enumerable: false });
   return value;
 }
@@ -307,6 +315,8 @@ export function createGateway({
   publicOrigin = null,
   callbackPort = 18765,
   callbackHost = "127.0.0.1",
+  keepaliveHeadersDelayMs = 45000,
+  maxInFlightBodyBytes = null,
 } = {}) {
   if (!store) throw new TypeError("store required");
   const normalizedProbeHosts = parseProbeHosts(probeHosts);
@@ -314,6 +324,7 @@ export function createGateway({
     requests = [],
     audit = [];
   let active = 0,
+    inFlightBodyBytes = 0,
     totalRequests = 0,
     totalErrors = 0,
     closing = false,
@@ -337,6 +348,7 @@ export function createGateway({
     uploadImages,
     downloadImages,
     timeoutMs: store.settings().timeoutMs,
+    postToolIdleMs: allowFailover ? POST_TOOL_IDLE_MS : null,
     postOutputIdleMs,
     continuation: store.settings().continuation,
     maxSessions: store.settings().maxSessions,
@@ -419,6 +431,17 @@ export function createGateway({
       keyCount: store.listKeys().filter((k) => !k.revokedAt).length,
     };
   };
+  function assertPromptByteLimit(body) {
+    const promptLimit = store.settings().maxPromptBytes;
+    if (
+      Number.isSafeInteger(promptLimit) &&
+      promptLimit > 0 &&
+      Number.isInteger(body?.__promptBytes) &&
+      body.__promptBytes > promptLimit
+    ) {
+      throw fault("PROMPT_SIZE_LIMIT", 413);
+    }
+  }
   function keyBindingDetails(key) {
     const account = key.accountId === null ? null : accounts.get(key.accountId);
     const boundAccount = account ? {
@@ -433,27 +456,26 @@ export function createGateway({
     req,
     res,
     body,
-    { owner, boundAccountId = null, route, playground = false, mcp = false, accountTestId = null } = {},
+    { owner, boundAccountId = null, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, onProviderStart } = {},
   ) {
     if (req.aborted || res.destroyed) return;
-    const canonical =
-      route === "responses"
-        ? protocol.normalizeResponsesRequest(body).body
-        : protocol.normalizeChatRequest(body);
+    // A conversation can grow past the point where the upstream finishes the turn at all.
+    // Rejecting it up front turns a 70-200 s dead wait into an immediate, explicit answer.
+    // Disabled by default (0).
+    assertPromptByteLimit(body);
     const settings = store.settings();
+    if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+    const canonical =
+      preNormalized ??
+      (route === "responses"
+        ? protocol.normalizeResponsesRequest(body).body
+        : protocol.normalizeChatRequest(body));
     if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
       Array.isArray(message.content) && message.content.some(part =>
         part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
       throw fault("REMOTE_IMAGES_DISABLED", 403);
-    // A conversation can grow past the point where the upstream finishes the turn at all.
-    // Rejecting it up front turns a 70-200 s dead wait into an immediate, explicit answer.
-    // Disabled by default (0).
-    const promptLimit = settings.maxPromptBytes;
-    if (Number.isSafeInteger(promptLimit) && promptLimit > 0 &&
-      Number.isInteger(body.__promptBytes) && body.__promptBytes > promptLimit)
-      throw fault("PROMPT_SIZE_LIMIT", 413);
-    if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
     const outputStreaming = !playground && body.stream === true;
+    const requestDeadline = performance.now() + settings.timeoutMs;
     let hardDestroyTimer = null;
     const controller = new AbortController(),
       timer = setTimeout(() => {
@@ -474,13 +496,15 @@ export function createGateway({
       }, settings.timeoutMs + 1000);
     timer.unref();
     controllers.add(controller);
-    const { imageCount, imageUrlChars } = measurePromptImagePayload(body);
     const delivery = createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
       thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
+      ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
       includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
-      promptChars: Math.max(0, (body.__promptChars ?? 0) - imageUrlChars), imageCount,
+      responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
+      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
       deferEmptyStart: !playground && !accountTestId && !canonical.native_search,
-      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000) });
+      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+      keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0 });
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     inFlightTasks.add(inFlightPromise);
@@ -513,7 +537,7 @@ export function createGateway({
     if (req.aborted || res.destroyed) disconnect();
     try {
       const publicRequest = !accountTestId && !playground;
-      identity = publicRequest ? resolveSessionIdentity(req.headers, canonical) : { sessionId: undefined, source: "admin" };
+      identity = publicRequest ? (preIdentity ?? resolveSessionIdentity(req.headers, canonical)) : { sessionId: undefined, source: "admin" };
       const sid = identity.sessionId;
       description = describeRequest(canonical);
       if (publicRequest && canonical.model === 'gemini-neon' && !canonical.native_search)
@@ -521,8 +545,17 @@ export function createGateway({
       const turn = async (acc, context) => {
         // A fresh attempt inherits nothing from a discarded short fragment.
         if (providerAttempts > 0) delivery.discard();
+        const timeoutMs = providerAttempts > 0 || context.waitedForCapacity
+          ? Math.ceil(requestDeadline - performance.now()) : settings.timeoutMs;
+        if (timeoutMs < 1) throw Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), {
+          nativeEvidence: { timeoutSource: 'request_deadline' },
+        });
         accountId = acc;
         providerAttempts++;
+        const monitorHeldOutput = allowFailover && publicRequest && outputStreaming && !mcp && !canonical.native_search &&
+          (providerAttempts === 1 || (providerAttempts === 2 && isHeldOutputTimeout(providerFailures[0]?.nativeEvidence?.timeoutSource)));
+        // Leave most of the original deadline available for recovery on short configured timeouts.
+        const heldOutputIdleMs = Math.min(HELD_OUTPUT_IDLE_MS, Math.floor(settings.timeoutMs / 3));
         let attemptDiagnostic = null;
         try { attemptDiagnostic = diagnostic?.attempt(); } catch {}
         if (!res.headersSent) {
@@ -530,21 +563,33 @@ export function createGateway({
           res.setHeader("X-Gemini-Failover-Count", String(providerAttempts - 1));
           if (context.responseSessionId) res.setHeader('X-Session-ID', context.responseSessionId);
           if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
+          if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
         }
-        try { return await provider.runTurn(acc, canonical, event => delivery.accept(event), { ...context, timeoutMs: settings.timeoutMs,
-          incrementalOutput: true, outputMode: outputStreaming ? 'stream' : 'buffered',
+        const retryAfterHeldOutput = providerFailures.some(failure => isHeldOutputTimeout(failure.nativeEvidence?.timeoutSource));
+        onProviderStart?.();
+        try { return await provider.runTurn(acc, canonical, event => delivery.accept(event), { ...context, timeoutMs,
+          preNormalized: true, incrementalOutput: true, deferToolCalls: true, outputMode: outputStreaming ? 'stream' : 'buffered',
+          retryAfterHeldOutput,
           getOutputCommitState: delivery.outputCommitState,
+          ...(monitorHeldOutput ? { getHeldOutputIdleMs: kind =>
+            !delivery.attemptDisposition().replayBlocked && !res.writableEnded && (kind === 'tool' || delivery.retryableShortfall)
+              ? heldOutputIdleMs : null } : {}),
           ...(attemptDiagnostic ? { nativeDiagnostic: attemptDiagnostic } : {}) }); }
         catch (error) {
-          // Only content the caller actually received commits this turn. A held
-          // tiny prefix is still replaceable by one retry.
-          error.responseStarted = res.headersSent === true || delivery.publishedBytes > 0 || delivery.callCount > 0 || res.destroyed === true;
-          if (!error.responseStarted && !error.unverifiedOutput && !error.postOutputIdleStall && delivery.retryableShortfall) error.shortOutput = true;
+          // Delivery owns the cross-attempt commit boundary: a held tiny prefix
+          // or comment-only SSE keepalive header is still replaceable without splicing output.
+          const disposition = delivery.attemptDisposition(error);
+          error.responseStarted = disposition.replayBlocked;
+          if (disposition.shortOutput) error.shortOutput = true;
+          if (!disposition.replayBlocked && !error.unverifiedOutput && isHeldOutputTimeout(error.nativeEvidence?.timeoutSource)) {
+            error.shortOutput = true;
+            delivery.discard();
+            delete error.partialResult;
+          }
           const evidence = safeNativeEvidence(error.nativeEvidence);
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (!res.headersSent) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
           if (evidence) try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
@@ -554,7 +599,8 @@ export function createGateway({
       };
       const output = accountTestId
         ? await pool.runTest(accountTestId, { model: canonical.model, signal: controller.signal }, turn)
-        : await pool.run({ owner, boundAccountId, sessionId: sid, signal: controller.signal, model: canonical.model }, turn);
+        : await pool.run({ owner, boundAccountId, sessionId: sid, signal: controller.signal, model: canonical.model,
+          accountWaitMs: publicRequest ? Math.min(ACCOUNT_WAIT_MS, Math.floor(settings.timeoutMs / 3)) : 0 }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
@@ -578,11 +624,14 @@ export function createGateway({
       await delivery.complete(result);
     } catch (error) {
       if (controller.signal.reason?.code === 'REQUEST_DEADLINE') {
-        error = Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), { nativeEvidence: error.nativeEvidence });
+        error = Object.assign(fault('NATIVE_TURN_TIMEOUT', 504), {
+          nativeEvidence: { ...error.nativeEvidence, timeoutSource: 'request_deadline' },
+        });
       } else if (controller.signal.reason?.code === 'SERVER_SHUTDOWN') {
         error = Object.assign(fault('SERVER_SHUTDOWN', 503), { nativeEvidence: error.nativeEvidence });
         if (!res.headersSent) res.setHeader('Retry-After', '2');
       }
+      if (error.code === 'ACCOUNT_QUEUE_TIMEOUT' && !res.headersSent) res.setHeader('Retry-After', '2');
       status =
         Number.isInteger(error.status) &&
         error.status >= 400 &&
@@ -600,7 +649,7 @@ export function createGateway({
       if (!playground && !accountTestId && !canonical.native_search && providerAttempts > 0 &&
           NO_OUTPUT_FAILURES.has(error.code) && !delivery.hasContent &&
           !error.partialResult?.content?.length && !error.partialResult?.calls?.length &&
-          !res.headersSent && !res.destroyed && !res.writableEnded &&
+          !res.destroyed && !res.writableEnded &&
           controller.signal.reason?.code !== 'CLIENT_DISCONNECTED') {
         // Codex treats HTTP422 as a reconnectable Responses stream failure;
         // its terminal HTTP400 path is required. Keep server_error + upstream cause.
@@ -608,9 +657,15 @@ export function createGateway({
         const terminal = Object.assign(fault('GENERATION_FAILED', terminalStatus), {
           terminalNoOutput: true, upstreamCode: errorCode, upstreamStatus: status, nativeEvidence,
         });
-        status = terminalStatus; errorCode = terminal.code; outputIncomplete = true; res.incomplete = true;
-        res.setHeader('X-Should-Retry', 'false');
-        throw terminal;
+        if (!res.headersSent) {
+          status = terminalStatus; errorCode = terminal.code; outputIncomplete = true; res.incomplete = true;
+          res.setHeader('X-Should-Retry', 'false');
+          throw terminal;
+        }
+        if (delivery.keepaliveOnlyHeaders) {
+          error = terminal;
+          errorCode = terminal.code;
+        }
       }
       let interrupted = false;
       try {
@@ -640,6 +695,7 @@ export function createGateway({
       if (hardDestroyTimer !== null) clearTimeout(hardDestroyTimer);
       req.off("aborted", disconnect);
       res.off("close", disconnect);
+      delivery.close();
       requests.unshift({
         id,
         at,
@@ -672,6 +728,37 @@ export function createGateway({
     }
   }
   const server = http.createServer(async (req, res) => {
+    let reservedBodyBytes = 0;
+    let transferredBodyBudget = false;
+    const bodyBudget = {
+      reserve(n) {
+        const limit = Number.isSafeInteger(maxInFlightBodyBytes) && maxInFlightBodyBytes > 0
+          ? maxInFlightBodyBytes
+          : Math.max(256 * 1024 * 1024, store.settings().maxBodyBytes * 2);
+        if (inFlightBodyBytes + n > limit) return false;
+        inFlightBodyBytes += n;
+        reservedBodyBytes += n;
+        return true;
+      },
+      release() {
+        if (!transferredBodyBudget && reservedBodyBytes > 0) {
+          inFlightBodyBytes = Math.max(0, inFlightBodyBytes - reservedBodyBytes);
+          reservedBodyBytes = 0;
+        }
+      },
+      transfer() {
+        if (transferredBodyBudget) return () => {};
+        transferredBodyBudget = true;
+        let held = reservedBodyBytes;
+        reservedBodyBytes = 0;
+        return () => {
+          if (held > 0) {
+            inFlightBodyBytes = Math.max(0, inFlightBodyBytes - held);
+            held = 0;
+          }
+        };
+      },
+    };
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -1030,7 +1117,7 @@ export function createGateway({
           });
         }
         if (p === "/admin/api/playground" && req.method === "POST") {
-          const b = await readJson(req, store.settings().maxBodyBytes);
+          const b = await readJson(req, store.settings().maxBodyBytes, { budget: bodyBudget });
           if (req.aborted || res.destroyed) return;
           return await execute(req, res, b, {
             owner: "admin-playground",
@@ -1041,7 +1128,7 @@ export function createGateway({
         throw fault("ENDPOINT_NOT_FOUND", 404);
       }
       if (p.startsWith("/v1/")) {
-        const identity = security.apiIdentity(req);
+        const apiIdentity = security.apiIdentity(req);
         if (url.search) throw fault("UNSUPPORTED_QUERY_PARAMETER");
         if (p === "/v1/models" && req.method === "GET") {
           return json(res, {
@@ -1065,23 +1152,59 @@ export function createGateway({
           req.method === "POST" &&
           ["/v1/chat/completions", "/v1/responses"].includes(p)
         ) {
-          const body = await readJson(req, store.settings().maxBodyBytes);
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
           if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
           const route = p.endsWith('responses') ? 'responses' : 'chat';
-          if (allowAutomaticRecovery) {
-            const canonical = route === 'responses' ? protocol.normalizeResponsesRequest(body).body : protocol.normalizeChatRequest(body);
-            const { sessionId } = resolveSessionIdentity(req.headers, canonical);
-            if (sessionId !== undefined) {
-              // A request accepted under a previous binding belongs to that account.
-              const resumeOwner = identity.boundAccountId === null ? identity.owner
-                : JSON.stringify([identity.owner, identity.boundAccountId]);
-              return await resumption.run({ req, res, owner: resumeOwner, sessionId, route, body }, async (input, output) => {
-                try { await execute(input, output, body, { ...identity, route }); }
-                catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
-              });
-            }
+          // Check resumption followers before rejecting busy slots, and reject new
+          // overloaded requests before expensive schema/image normalization.
+          // Keep cached and running turns scoped to the binding under which they were admitted.
+          const resumeOwner = apiIdentity.boundAccountId === null ? apiIdentity.owner
+            : JSON.stringify([apiIdentity.owner, apiIdentity.boundAccountId]);
+          const explicitIdentity = resolveSessionIdentity(req.headers, null);
+          const runResumableLeader = (input, output, onProviderStart, opts) => {
+            const releaseLeaderBody = bodyBudget.transfer();
+            return (async () => {
+              try { await execute(input, output, body, { ...apiIdentity, route, onProviderStart, ...opts }); }
+              catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
+              finally { releaseLeaderBody(); }
+            })();
+          };
+          if (
+            allowAutomaticRecovery &&
+            resumption.size > 0 &&
+            explicitIdentity.sessionId !== undefined &&
+            resumption.has({ owner: resumeOwner, sessionId: explicitIdentity.sessionId, route, body })
+          ) {
+            return await resumption.run({ req, res, owner: resumeOwner, sessionId: explicitIdentity.sessionId, route, body }, (input, output, onProviderStart) =>
+              runResumableLeader(input, output, onProviderStart));
           }
-          return await execute(req, res, body, { ...identity, route });
+          const maybePiResumptionFollower =
+            allowAutomaticRecovery &&
+            resumption.size > 0 &&
+            explicitIdentity.sessionId === undefined &&
+            typeof body.prompt_cache_key === 'string' &&
+            body.prompt_cache_key.length > 0 &&
+            resumption.hasBodyCandidate({ owner: resumeOwner, route, body });
+          if (active >= settings.maxConcurrent && !maybePiResumptionFollower) {
+            throw fault("GATEWAY_BUSY", 429);
+          }
+          const canonical = route === 'responses'
+            ? protocol.normalizeResponsesRequest(body).body
+            : protocol.normalizeChatRequest(body);
+          const identity = explicitIdentity.sessionId !== undefined
+            ? explicitIdentity
+            : resolveSessionIdentity(req.headers, canonical);
+          if (allowAutomaticRecovery && identity.sessionId !== undefined) {
+            if (active >= settings.maxConcurrent && !resumption.has({ owner: resumeOwner, sessionId: identity.sessionId, route, body })) {
+              throw fault("GATEWAY_BUSY", 429);
+            }
+            return await resumption.run({ req, res, owner: resumeOwner, sessionId: identity.sessionId, route, body }, (input, output, onProviderStart) =>
+              runResumableLeader(input, output, onProviderStart, { canonical, identity }));
+          }
+          if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+          return await execute(req, res, body, { ...apiIdentity, route, canonical, identity });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
       }
@@ -1109,7 +1232,7 @@ export function createGateway({
         }
         let rpcMessage;
         try {
-          rpcMessage = await readJson(req, store.settings().maxBodyBytes, { distinguishNonObject: true });
+          rpcMessage = await readJson(req, store.settings().maxBodyBytes, { distinguishNonObject: true, budget: bodyBudget });
         } catch (err) {
           if (err?.code === "INVALID_JSON") {
             return json(res, jsonRpcError(null, -32700, "Parse error"), 200);
@@ -1135,19 +1258,14 @@ export function createGateway({
           const onAbort = () => capture.destroy();
           signal?.addEventListener("abort", onAbort, { once: true });
           const serialized = JSON.stringify(chatPayload);
-          const payloadWithChars = { ...chatPayload, stream: false };
-          Object.defineProperty(payloadWithChars, "__promptBytes", {
+          const payloadWithBytes = { ...chatPayload, stream: false };
+          Object.defineProperty(payloadWithBytes, "__promptBytes", {
             value: Math.max(rawMcpBytes, Buffer.byteLength(serialized, "utf8")),
             enumerable: false,
             configurable: true,
           });
-          Object.defineProperty(payloadWithChars, "__promptChars", {
-            value: Math.max(typeof rpcMessage?.__promptChars === "number" ? rpcMessage.__promptChars : 0, serialized.length),
-            enumerable: false,
-            configurable: true,
-          });
           try {
-            await execute(req, capture, payloadWithChars, { ...identity, route: "chat", mcp: true });
+            await execute(req, capture, payloadWithBytes, { ...identity, route: "chat", mcp: true });
           } finally {
             signal?.removeEventListener("abort", onAbort);
           }
@@ -1178,6 +1296,7 @@ export function createGateway({
             try {
               if (name === "ask_gemini") {
                 assertMcpPromptLimit();
+                if (active >= store.settings().maxConcurrent) throw fault("GATEWAY_BUSY", 429);
                 const chatPayload = normalizeAskGeminiArgs(args, {
                   allowedModels: protocol.NATIVE_MODELS,
                 });
@@ -1200,6 +1319,7 @@ export function createGateway({
               }
               if (name === "gemini_search") {
                 assertMcpPromptLimit();
+                if (active >= store.settings().maxConcurrent) throw fault("GATEWAY_BUSY", 429);
                 const chatPayload = normalizeGeminiSearchArgs(args);
                 const result = await runGatewayChatTool(chatPayload, signal);
                 const sourcesMd = formatMcpCitationsMarkdown(result.annotations);
@@ -1287,6 +1407,8 @@ export function createGateway({
           : 500;
       if (!res.headersSent) json(res, errorPayload(error), status);
       else res.end();
+    } finally {
+      bodyBudget.release();
     }
   });
   server.requestTimeout = 30000;

@@ -234,7 +234,7 @@ test("caller cancellation is not reclassified as a provider reset after local cl
 });
 
 test("real gateway keeps a committed validated SSE tool call from a reset native turn with incomplete diagnostics", async (t) => {
-  const wire = await resetFixture(t, { output: textFrame(toolBlock) });
+  const wire = await resetFixture(t, { output: textFrame(toolBlock + '\n') });
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
   f.app.provider.openTurn = wire.openTurn;

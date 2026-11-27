@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { NativeDirectProvider } from '../../src/native-provider.mjs';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
-import { automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
+import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
+import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.mjs';
 import { toChatAnnotations } from '../../src/openai-contract.mjs';
 import { normalizeOpenCodeModelId } from './models.js';
@@ -105,6 +106,7 @@ export function createOpenCodeFetch({
   async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved }) {
     let attempts = 0;
     let recoveryCode;
+    let recoveryReason;
     let authRefreshed = false;
     let pinnedAccountEpoch;
 
@@ -171,8 +173,10 @@ export function createOpenCodeFetch({
       try {
         return await provider.runTurn('opencode-session', payload, onDelta, {
           incrementalOutput: Boolean(payload.stream),
+          deferToolCalls: true,
           signal,
           recoveryCode,
+          recoveryReason,
           getOutputCommitState,
           timeoutMs,
         });
@@ -185,9 +189,11 @@ export function createOpenCodeFetch({
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
-          if (kind && kind !== 'quota' && attempts < 1) {
+          const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
+          if (kind && kind !== 'quota' && attempts < maxRetries) {
             attempts++;
             recoveryCode = err.code;
+            recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null;
             continue;
           }
         }
@@ -346,6 +352,7 @@ export function createOpenCodeFetch({
         created,
         model: effectiveModel,
         choices: [{ index: 0, delta, finish_reason: finishReason }],
+        ...(includeUsage ? { usage: null } : {}),
         ...extra,
       };
       pushSse(`data: ${JSON.stringify(chunk)}\n\n`);
@@ -422,11 +429,16 @@ export function createOpenCodeFetch({
           return;
         }
         if (
-          !streamAbort.signal.aborted &&
-          err?.code === 'NATIVE_TURN_TIMEOUT' &&
-          err?.unverifiedOutput !== true &&
-          err?.postOutputIdleStall === true &&
-          (publishedBytes > 0 || toolCallCount > 0)
+          canCompleteInterruptedOutput({
+            error: err,
+            publishedBytes,
+            callCount: toolCallCount,
+            hasVisibleText: publishedBytes > 0,
+            aborted: streamAbort.signal.aborted === true,
+            allowPrefixPartialOnTransport: false,
+            salvageToolErrors: true,
+            toolErrors: TOOL_ERRORS,
+          })
         ) {
           sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
           if (includeUsage) {

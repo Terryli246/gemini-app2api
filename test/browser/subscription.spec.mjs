@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { fixture } from '../gateway-fixture.mjs';
 import { varintField as v } from '../../native-wire/protobuf.mjs';
-const snapshot = (tier = 2) => v(2, tier);
+const snapshot = (tier = 2) => v(21, tier);
 test.beforeEach(async ({ context }) => {
   // Isolate explicit subscription lookups from the separately tested usage scheduler.
   await context.addInitScript(() => localStorage.setItem('gemini_quota_auto', 'false'));
@@ -31,8 +31,14 @@ test('subscription lookup is explicit, account scoped, bilingual and clear about
     release();
     await expect(row.locator('[data-subscription-tier]')).toHaveText('Google AI Pro');
     await expect(button).toBeFocused();
-    await expect(row.locator('[data-subscription-feedback]')).toContainText('Google GetUsageInfo');
+    await expect(row.locator('[data-subscription-feedback]')).toContainText('Google GetUserStatus');
     await expect(row.locator('[data-subscription-observed]')).toBeVisible();
+    // Repeating within the 30s local throttle preserves the confirmed tier badge and shows friendly copy.
+    await button.click();
+    await expect(row.locator('[data-subscription-tier]')).toHaveText('Google AI Pro');
+    await expect(row.locator('[data-subscription-feedback]')).toContainText('SUBSCRIPTION_REFRESH_THROTTLED');
+    await expect(row.locator('[data-subscription-feedback]')).not.toContainText('Current tier unknown');
+    expect(calls).toBe(1);
     await page.keyboard.press('Escape');
     await page.locator('[data-account-card="acc-1"] [data-action="open-drawer"]').click();
     await expect(page.locator('#account-drawer [data-subscription="acc-1"] [data-subscription-tier]')).toHaveText('Unknown');
@@ -67,5 +73,33 @@ test('unrecognized Google subscription enum remains unknown rather than guessed 
     await expect(row.locator('[data-subscription-tier]')).toHaveText('Unknown');
     await expect(row).toContainText('Not checked or no recognized tier returned.');
     expect(f.seen).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test('confirmed Free subscription clears stale pre-Free Neon access badge on card and drawer while keeping Hydrogen', async ({ page }) => {
+  const preFreeAt = Date.parse('2026-10-25T12:00:00.000Z');
+  const f = await fixture({ adminPassword: '', subscriptionFetch: async () => ({ payload: snapshot(1), observedAt: '2026-10-28T12:00:00.000Z' }) });
+  f.store.data.accounts[0].providerStates = {
+    'gemini-neon': { state: 'verified', checkedAt: preFreeAt, mode: 3, attributionVerified: true },
+    'gemini-hydrogen': { state: 'verified', checkedAt: preFreeAt, mode: 1, attributionVerified: true },
+  };
+  f.store.save();
+  try {
+    await page.goto(f.base + '/admin/#accounts');
+    const card = page.locator('[data-account-card="acc-0"]');
+    await expect(card.locator('[data-model-chip="gemini-neon"]')).toHaveClass(/ok/);
+    await card.locator('[data-action="open-drawer"]').click();
+    const subRow = page.locator('#account-drawer [data-subscription="acc-0"]');
+    await subRow.locator('[data-action="refresh-subscription"]').click();
+    await expect(subRow.locator('[data-subscription-tier]')).toHaveText('Free');
+    const neonRow = page.locator('#account-drawer [data-provider-model="gemini-neon"]');
+    await expect(neonRow).toHaveAttribute('data-provider-state', 'unverified');
+    await expect(neonRow).toHaveAttribute('data-plan-excluded', 'true');
+    await expect(neonRow).toContainText('Free plan · not routed');
+    await expect(page.locator('#account-drawer [data-provider-model="gemini-hydrogen"]')).toHaveAttribute('data-provider-state', 'verified');
+    await page.keyboard.press('Escape');
+    await expect(card.locator('[data-model-chip="gemini-neon"]')).toHaveClass(/unavailable/);
+    await expect(card.locator('[data-model-chip="gemini-neon"]')).not.toHaveClass(/\bok\b/);
+    await expect(card.locator('[data-model-chip="gemini-hydrogen"]')).toHaveClass(/ok/);
   } finally { await f.close(); }
 });

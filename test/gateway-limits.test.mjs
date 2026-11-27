@@ -456,7 +456,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.equal(text1.includes('"incomplete":true'), false, "completed model frame must not be marked incomplete");
   assert.match(text1, /data: \[DONE\]/);
 
-  // 2. A stalled upstream fails after postToolIdleMs once a valid tool call is emitted.
+  // 2. A verified idle stall after a delivered tool call retains qualified completion.
   let cancelled2 = false;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Looking up.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"idle-tool"}}\n```\n';
@@ -478,10 +478,10 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t2 < 3000, "post-tool idle watchdog must finish promptly");
   assert.equal(cancelled2, true);
   assert.match(text2, /idle-tool/);
-  assert.match(text2, /"code":"NATIVE_TURN_TIMEOUT".*"status":504/);
-  assert.doesNotMatch(text2, /"finish_reason":"tool_calls"|\[DONE\]/);
+  assert.match(text2, /"finish_reason":"tool_calls".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.match(text2, /data: \[DONE\]/);
 
-  // 3. The post-output watchdog sends an SSE error after committed text.
+  // 3. The post-output watchdog retains qualified completion after verified text.
   let cancelled3 = false;
   const bigReply = "Reply body ".repeat(260);
   f.app.provider.openTurn = () => ({
@@ -502,11 +502,11 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t3 < 3000, "post-output idle watchdog must finish promptly");
   assert.equal(cancelled3, true);
   assert.match(text3, /Reply body/);
-  assert.match(text3, /"code":"NATIVE_TURN_TIMEOUT".*"status":504/);
-  assert.doesNotMatch(text3, /"finish_reason":"stop"|\[DONE\]/);
+  assert.match(text3, /"finish_reason":"stop".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.match(text3, /data: \[DONE\]/);
   assert.equal(f.app.overview().requests[0].status, 504);
 
-  // 4. A stall while the prefix is held returns an HTTP 504 on attempt 1.
+  // 4. A verified short reply can finish as qualified output without a retry.
   let shortAttempts = 0;
   let shortCancelled = false;
   f.app.provider.openTurn = () => {
@@ -525,14 +525,15 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
     method: "POST",
     body: { model: "gemini-neon", stream: true, messages: [{ role: "user", content: "short stalled reply" }] },
   });
-  assert.equal(resShort.status, 504);
-  assert.match(resShort.headers.get('content-type'), /application\/json/);
-  const shortError = await resShort.json();
+  assert.equal(resShort.status, 200);
+  assert.match(resShort.headers.get('content-type'), /text\/event-stream/);
+  const shortWire = await resShort.text();
   assert.ok(Date.now() - tShort < 3000, "short stalled reply must finish promptly");
   assert.equal(shortAttempts, 1, "clean post-output stall must not waste a shortOutputRetry");
   assert.equal(shortCancelled, true);
-  assert.equal(shortError.error.code, 'NATIVE_TURN_TIMEOUT');
-  assert.doesNotMatch(JSON.stringify(shortError), /Short verified reply/);
+  assert.match(shortWire, /Short verified reply/);
+  assert.match(shortWire, /"finish_reason":"stop".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.match(shortWire, /data: \[DONE\]/);
 
   // 5. Slow mid-tool-call pause (> postOutputIdleMs) while tool_call fence is still unclosed MUST NOT
   //    be killed prematurely with 504 -> 422; once the closing fence arrives, it completes cleanly.
@@ -577,4 +578,108 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.match(text4, /"finish_reason":"stop"/);
   assert.equal(text4.includes('"incomplete":true'), false);
   assert.match(text4, /data: \[DONE\]/);
+});
+
+test('F2 & F8: global in-flight body-byte budget, pre-decode GATEWAY_BUSY admission, and Chat SSE single-usage compliance', async (t) => {
+  // 1. Pre-decode admission: when maxConcurrent is saturated, a new request carrying an invalid
+  //    image_url is rejected immediately with 429 GATEWAY_BUSY (before normalization/image decoding),
+  //    and once idle the same request reaches normalization and returns 400.
+  const f = await fixture({ delay: 180, allowAutomaticRecovery: true });
+  t.after(f.close);
+  f.store.updateSettings({ maxConcurrent: 1 });
+  const inFlight = f.api('/v1/chat/completions', {
+    method: 'POST',
+    body,
+    headers: { 'X-Session-ID': 'slot-holder' },
+  });
+  while (!f.seen.length) await new Promise((r) => setTimeout(r, 5));
+  const badImagePayload = {
+    model: 'gemini-argon',
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,!!!not-valid-base64!!!' } }] }],
+  };
+  const rejectedBusy = await f.api('/v1/chat/completions', { method: 'POST', body: badImagePayload });
+  assert.equal(rejectedBusy.status, 429);
+  assert.equal((await rejectedBusy.json()).error.code, 'GATEWAY_BUSY');
+  // Unrelated request with a spoofed prompt_cache_key must ALSO be rejected with 429 GATEWAY_BUSY before decoding images.
+  const rejectedSpoofedCacheKey = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'User-Agent': 'pi/1.5.2 (darwin; node/v24; arm64)' },
+    body: { ...badImagePayload, prompt_cache_key: 'unrelated-key' },
+  });
+  assert.equal(rejectedSpoofedCacheKey.status, 429);
+  assert.equal((await rejectedSpoofedCacheKey.json()).error.code, 'GATEWAY_BUSY');
+  // HTTP /mcp ask_gemini must also reject with GATEWAY_BUSY before decoding images when full.
+  const rejectedMcp = await f.api('/mcp', {
+    method: 'POST',
+    body: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'ask_gemini',
+        arguments: {
+          prompt: 'describe',
+          images: [{ data_url: 'data:image/png;base64,!!!not-valid-base64!!!' }],
+        },
+      },
+    },
+  });
+  assert.equal(rejectedMcp.status, 200);
+  const mcpJson = await rejectedMcp.json();
+  assert.equal(mcpJson.result?.isError, true);
+  assert.match(mcpJson.result?.content?.[0]?.text || '', /GATEWAY_BUSY/);
+  assert.equal((await inFlight).status, 200);
+  const rejectedAfterIdle = await f.api('/v1/chat/completions', { method: 'POST', body: badImagePayload });
+  assert.equal(rejectedAfterIdle.status, 400);
+
+  // 2. Chat SSE include_usage=true through gateway delivery: intermediate chunks have usage:null,
+  //    and only the final choices:[] chunk carries non-null usage.
+  const sseRes = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { ...body, stream: true, stream_options: { include_usage: true } },
+  });
+  assert.equal(sseRes.status, 200);
+  const sseText = await sseRes.text();
+  const packets = sseText.split('\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+  assert.ok(packets.length >= 4);
+  for (const p of packets.slice(0, -1)) {
+    assert.equal(p.usage, null, 'gateway intermediate Chat SSE chunks must emit usage: null');
+  }
+  assert.deepEqual(packets.at(-1).choices, []);
+  assert.equal(typeof packets.at(-1).usage?.prompt_tokens, 'number');
+  assert.ok(packets.at(-1).usage.prompt_tokens > 0);
+
+  // 3. Global in-flight body-bytes budget sheds oversized concurrent body before completing read,
+  //    retains the reservation across a detached resumable leader until execution finishes,
+  //    and releases cleanly afterwards.
+  const fBudget = await fixture({ delay: 180, allowAutomaticRecovery: true, maxInFlightBodyBytes: 6000 });
+  t.after(fBudget.close);
+  const mediumPayload = JSON.stringify({ model: 'gemini-argon', messages: [{ role: 'user', content: 'a'.repeat(4000) }] });
+  const detachCtrl = new AbortController();
+  const detachedLeader = fetch(fBudget.base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + fBudget.key.key, 'Content-Type': 'application/json', 'X-Session-ID': 'budget-leader' },
+    body: mediumPayload,
+    signal: detachCtrl.signal,
+  }).catch(() => null);
+  while (!fBudget.seen.length) await new Promise((r) => setTimeout(r, 5));
+  detachCtrl.abort();
+  await detachedLeader;
+  // Leader disconnected, but its resumable turn is still running -> body budget stays reserved!
+  assert.equal(fBudget.app.overview().metrics.active, 1);
+  const secondBig = await fetch(fBudget.base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + fBudget.key.key, 'Content-Type': 'application/json' },
+    body: mediumPayload,
+  });
+  assert.equal(secondBig.status, 429);
+  assert.equal((await secondBig.json()).error.code, 'GATEWAY_BUSY');
+  while (fBudget.app.overview().metrics.active > 0) await new Promise((r) => setTimeout(r, 10));
+  // After background leader settles, budget is released and a new mediumPayload succeeds.
+  const thirdBig = await fetch(fBudget.base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + fBudget.key.key, 'Content-Type': 'application/json' },
+    body: mediumPayload,
+  });
+  assert.equal(thirdBig.status, 200);
 });

@@ -24,6 +24,7 @@ export const productTests = Object.freeze([
   'test/gateway-key-account-binding.test.mjs',
   'test/gateway-limits.test.mjs',
   'test/gateway-live-runner.test.mjs',
+  'test/gateway-long-context-adversarial.test.mjs',
   'test/gateway-mcp-http.test.mjs',
   'test/gateway-native-diagnostic.test.mjs',
   'test/gateway-native-search-api.test.mjs',
@@ -64,6 +65,7 @@ export const productTests = Object.freeze([
   'test/gateway-tool-fences.test.mjs',
   'test/gateway-tos.test.mjs',
   'test/gateway-transport.test.mjs',
+  'test/gateway-win32-compat.test.mjs',
   'test/openai-contract.test.mjs',
   'test/admin-v2-static.test.mjs',
   'native-wire/test/native-provider.test.mjs',
@@ -77,4 +79,6 @@ export const productTests = Object.freeze([
   'test/mcp-package-build.test.mjs',
   'test/opencode-extension.test.mjs',
   'test/opencode-package-build.test.mjs',
+  'test/cli-extension.test.mjs',
+  'test/cli-package-build.test.mjs',
 ]);

@@ -3,8 +3,8 @@ import { fault } from "./state.mjs";
 import { normalizeRoutingAccountIds } from './routing-policy.mjs';
 import { isExplicitQuotaFailure } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
-import { automaticRecoveryKind } from './automatic-recovery.mjs';
-import { ACCOUNT_MODELS, isProviderRejection } from "./provider-state.mjs";
+import { TOOL_ERRORS, automaticRecoveryKind, isHeldOutputTimeout } from './automatic-recovery.mjs';
+import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed } from "./provider-state.mjs";
 import { canonicalModel } from "../openai-contract.mjs";
 import { ModelTelemetry } from "./model-telemetry.mjs";
 const keyOf = (owner, id) => crypto.createHash("sha256").update(owner + "\0" + id).digest("hex");
@@ -37,12 +37,80 @@ export function classifyFailure(error) {
   if (error?.status === 429 || error?.grpcStatus === 8 || ["NATIVE_QUOTA_EXHAUSTED", "NATIVE_RATE_LIMITED", "UPSTREAM_QUOTA", "QUOTA_EXHAUSTED"].includes(code)) return "quota";
   if (error?.status === 401 || error?.status === 403 || ["NATIVE_PERMISSION_OR_AUTH", "NATIVE_AUTH_REJECTED", "NATIVE_PERMISSION_REJECTED", "ACCOUNT_LOGIN_REQUIRED"].includes(code)) return "auth";
   if (code === "NATIVE_PRECONDITION_REQUIRED" || isProviderRejection(error)) return "precondition";
-  if (["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_FAILED", "NATIVE_TRANSPORT_TIMEOUT", "OAUTH_REFRESH_FAILED", "UPSTREAM_UNAVAILABLE", "NATIVE_UPSTREAM_UNAVAILABLE"].includes(code)) return "transient";
+  if (["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_FAILED", "NATIVE_TRANSPORT_TIMEOUT", "NATIVE_IMAGE_UPLOAD_RESET", "NATIVE_IMAGE_UPLOAD_TIMEOUT", "OAUTH_REFRESH_FAILED", "UPSTREAM_UNAVAILABLE", "NATIVE_UPSTREAM_UNAVAILABLE"].includes(code)) return "transient";
   return "other";
+}
+
+/** Pure gateway retry planner. Separates account/session bookkeeping in AccountPool
+ * from budget/policy decisions while preserving overlapping retry counters. */
+export function planRetry(failure, ledger, policy, availability) {
+  const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota } = failure;
+  if (error?.responseStarted === true) return { action: 'stop' };
+  const isToolError = TOOL_ERRORS.has(error?.code);
+  const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
+  const automaticKind = policy.allowAutomaticRecovery && !(toolProtocolCapped && rawAutomaticKind === 'tool_protocol')
+    ? rawAutomaticKind
+    : null;
+  const quotaRetry = (policy.allowQuotaFailover || policy.allowAutomaticRecovery) && explicitQuota;
+  const emptyRetry = policy.allowEmptyResponseFailover && verifiedEmpty && ledger.emptyRecoveries === 0;
+  // A turn interrupted before showing usable output may be replaced once without splicing,
+  // except on terminal refusal/auth/precondition/downgrade or unpermitted quota failures.
+  const quotaAllowed = policy.allowFailover || policy.allowQuotaFailover || policy.allowAutomaticRecovery;
+  const shortOutputRetry =
+    !toolProtocolCapped &&
+    error?.shortOutput === true &&
+    error?.code !== 'NATIVE_RESPONSE_REFUSED' &&
+    error?.code !== 'MODEL_DOWNGRADE_REJECTED' &&
+    kind !== 'auth' &&
+    kind !== 'precondition' &&
+    (kind !== 'quota' || quotaAllowed) &&
+    ledger.shortOutputRecoveries === 0;
+  const generalRetry = policy.allowFailover && ['quota', 'transient'].includes(kind) && ledger.attempt + 1 < 3;
+  const quotaFailuresDelta = quotaRetry ? 1 : 0;
+  if (
+    !(automaticKind || quotaRetry || emptyRetry || generalRetry || shortOutputRetry) ||
+    ledger.attempt + 1 >= ledger.maxAttempts + ledger.quotaFailures + quotaFailuresDelta
+  ) {
+    return { action: 'stop', quotaFailuresDelta };
+  }
+  const budgetDelta = {
+    quotaFailures: quotaFailuresDelta,
+    emptyRecoveries: emptyRetry ? 1 : 0,
+    shortOutputRecoveries: shortOutputRetry ? 1 : 0,
+    toolProtocolRecoveries: (automaticKind === 'tool_protocol' || (isToolError && shortOutputRetry)) ? 1 : 0,
+  };
+  const reason = automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : kind);
+  const nextRecoveryCode = (automaticKind === 'tool_protocol' || automaticKind === 'structured_output') ? error.code : undefined;
+  const nextRecoveryReason = (automaticKind === 'tool_protocol' || automaticKind === 'structured_output')
+    ? (error.toolProtocolReason ?? error.nativeEvidence?.toolProtocolReason ?? null)
+    : undefined;
+  const metadata = {
+    reason,
+    quotaFailover: quotaRetry,
+    emptyRecovery: emptyRetry,
+    shortOutputRecovery: shortOutputRetry,
+    automaticRecovery: Boolean(automaticKind),
+  };
+  if (availability.hasAlternative) {
+    return { action: 'try_alternative', budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs: 0 };
+  }
+  const canRetrySameAccount =
+    ledger.triedCount === 1 &&
+    ledger.sameAccountRetries < 1 &&
+    ((policy.allowFailover && shortOutputRetry && isHeldOutputTimeout(error?.nativeEvidence?.timeoutSource)) ||
+      (policy.allowAutomaticRecovery && (SAME_ACCOUNT_RECOVERY_KINDS.has(automaticKind) || shortOutputRetry)));
+  if (!canRetrySameAccount) {
+    return { action: 'stop', quotaFailuresDelta };
+  }
+  const delayMs = automaticKind === 'transport' && policy.sameAccountRetryDelayMs > 0
+    ? policy.sameAccountRetryDelayMs
+    : 0;
+  return { action: 'retry_same', budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs };
 }
 export class AccountPool {
   #routingAccountIds;
   #telemetry;
+  #capacityWaiters = new Set();
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
@@ -81,19 +149,40 @@ export class AccountPool {
   available(model = "gemini-neon") {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
-    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready" && this.stats(a.id).inFlight < 2);
+    return this.#readyAccounts(model).filter(a => this.stats(a.id).inFlight < 2);
+  }
+  #readyAccounts(model) {
+    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready" && modelRoutingAllowed(a, model));
+  }
+  #waitForCapacity(ms, signal) {
+    return new Promise(resolve => {
+      const finish = released => {
+        clearTimeout(timer);
+        this.#capacityWaiters.delete(finish);
+        signal?.removeEventListener('abort', abort);
+        resolve(released);
+      };
+      const abort = () => finish(false);
+      const timer = setTimeout(abort, ms);
+      this.#capacityWaiters.add(finish);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
   }
   snapshotAccounts() {
     return this.accounts.list().map(a => {
       const stat = this.stats(a.id);
       // Historical provider rejections remain evidence, never an admission block.
       const states = Object.fromEntries(ACCOUNT_MODELS.map(model => [model, a.modelStates?.[model] ?? { state: "unverified", checkedAt: null, mode: null, errorCode: null }]));
-      const eligible = this.routingAllowed(a.id) && a.enabled && a.status === "ready" && stat.inFlight < 2;
+      const baseEligible = this.routingAllowed(a.id) && a.enabled && a.status === "ready" && stat.inFlight < 2;
+      const byModel = Object.fromEntries(ACCOUNT_MODELS.map(model => [model, baseEligible && modelRoutingAllowed(a, model)]));
+      const planExcludedModels = ACCOUNT_MODELS.filter(model => !modelRoutingAllowed(a, model));
+      const eligible = ACCOUNT_MODELS.some(model => byModel[model]);
       return {
         ...a, ...stat,
         routingAllowed: this.routingAllowed(a.id),
         routingExclusionReason: this.routingAllowed(a.id) ? null : 'DEPLOYMENT_ACCOUNT_ALLOWLIST',
-        routingEligibilityByModel: Object.fromEntries(ACCOUNT_MODELS.map(model => [model, eligible])),
+        routingEligibilityByModel: byModel,
+        planExcludedModels,
         modelStates: states, modelTelemetry: this.#telemetry.account(a.id), routingEligible: eligible,
       };
     });
@@ -124,6 +213,8 @@ export class AccountPool {
       this.runtime.delete(id);
       this.#telemetry.forgetAccount(id);
     }
+    // Waiters recheck eligibility and claim a slot synchronously in arrival order.
+    for (const wake of this.#capacityWaiters) wake(true);
   }
   async runTest(accountId, { model, signal }, execute) {
     model = canonicalModel(model);
@@ -150,7 +241,7 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, boundAccountId = null, sessionId, signal, model = "gemini-neon" }, execute) {
+  async run({ owner, boundAccountId = null, sessionId, signal, model = "gemini-neon", accountWaitMs = 0 }, execute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
     if (typeof owner !== "string" || !owner) throw fault("INVALID_OWNER", 401);
@@ -179,14 +270,15 @@ export class AccountPool {
       const account = this.accounts.get(boundAccountId);
       if (account && !account.enabled) throw fault("ACCOUNT_DISABLED", 503);
       if (!account || account.status !== "ready" || account.authenticationStatus !== "signed_in" ||
-          !this.routingAllowed(account.id) || this.stats(account.id).inFlight >= 2) {
+          !this.routingAllowed(account.id) || !modelRoutingAllowed(account, model) || this.stats(account.id).inFlight >= 2) {
         throw fault("ACCOUNT_UNAVAILABLE", 503);
       }
       return [account];
     };
     const tried = new Set();
-    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, sameAccountRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, quotaFailures = 0, outcome = null;
+    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
+    const capacityDeadline = performance.now() + accountWaitMs;
     try {
       if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);
       const boundaryRecovery = remembered?.model === model ? remembered : null;
@@ -198,6 +290,15 @@ export class AccountPool {
         }
         if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
         let choices = available().filter(a => !tried.has(a.id));
+        let waitedForCapacity = false;
+        while (boundAccountId === null && attempt === 0 && accountWaitMs > 0 && !choices.length && this.#readyAccounts(model).length) {
+          const remaining = Math.ceil(capacityDeadline - performance.now());
+          const released = remaining > 0 && await this.#waitForCapacity(remaining, signal);
+          if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);
+          if (!released || performance.now() >= capacityDeadline) throw fault('ACCOUNT_QUEUE_TIMEOUT', 503);
+          waitedForCapacity = true;
+          choices = this.available(model);
+        }
         if (!choices.length && sameAccountRetryId) {
           choices = available().filter(a => a.id === sameAccountRetryId);
           sameAccountRetryId = null;
@@ -222,52 +323,62 @@ export class AccountPool {
           this.failovers.unshift(event); this.failovers.length = Math.min(100, this.failovers.length); this.onFailover(event);
         }
         try {
-          const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal,
-            failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode });
+          const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal, waitedForCapacity,
+            failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
           this.#telemetry.succeed(account.id, model, result);
           outcome = { accountId: account.id, model, lastFailure: null };
           session.turns++;
           return { result, accountId: account.id, sessionId: id };
         } catch (error) {
-          stat.failures++;
-          this.#telemetry.fail(account.id, model, error);
+          const benignPostIdle = error?.postToolIdleStall === true || error?.postOutputIdleStall === true;
+          if (!benignPostIdle) {
+            stat.failures++;
+            this.#telemetry.fail(account.id, model, error);
+          } else {
+            this.#telemetry.succeed(account.id, model, error?.partialResult ?? {});
+            session.turns++;
+          }
           const kind = classifyFailure(error);
           if (kind === "auth") this.accounts.invalidate?.(account.id);
-          const automaticKind = this.allowAutomaticRecovery ? automaticRecoveryKind(error, model) : null;
-          const quotaRetry = (this.allowQuotaFailover || this.allowAutomaticRecovery) && isExplicitQuotaFailure(error);
-          const verifiedEmpty = isVerifiedEmptyResponse(error, model);
-          const emptyRetry = this.allowEmptyResponseFailover && verifiedEmpty && emptyRecoveries === 0;
-          const recoveryKind = automaticKind ?? kind;
-          outcome = { accountId: account.id, model, lastFailure: recoveryKind ? { accountId: account.id, model, kind: recoveryKind } : null };
-          // Once output has been committed, another attempt would splice a new
-          // answer/tool set into an existing response. Preserve this interruption.
-          if (error.responseStarted === true) throw error;
-          // A turn that was interrupted before showing the caller anything usable
-          // may be replaced once. This is not a splice: no output was committed.
-          const shortOutputRetry = error.shortOutput === true && error.code !== "NATIVE_RESPONSE_REFUSED" && shortOutputRecoveries === 0;
-          const generalRetry = this.allowFailover && ['quota', 'transient'].includes(kind) && attempt + 1 < 3;
-          if (quotaRetry) quotaFailures++;
-          if (!(automaticKind || quotaRetry || emptyRetry || generalRetry || shortOutputRetry) || attempt + 1 >= maxAttempts + quotaFailures) throw error;
-          if (emptyRetry) emptyRecoveries++;
-          if (shortOutputRetry) shortOutputRecoveries++;
-          if (automaticKind === 'tool_protocol' || automaticKind === 'structured_output') formatRecoveryCode = error.code;
-          previous = { id: account.id, reason: automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : kind), quotaFailover: quotaRetry,
-            emptyRecovery: emptyRetry, shortOutputRecovery: shortOutputRetry, automaticRecovery: !!automaticKind };
+          const rawAutomaticKind = this.allowAutomaticRecovery ? automaticRecoveryKind(error, model) : null;
+          const recoveryKind = rawAutomaticKind ?? kind;
+          // Verified post_tool / post_output idle stalls delivered usable output; do not poison
+          // sticky session affinity (which would ping-pong accounts and thrash per-account blobCache).
+          outcome = {
+            accountId: account.id,
+            model,
+            lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
+          };
           const hasAlternative = boundAccountId === null && this.available(model).some(a => !tried.has(a.id));
-          if (!hasAlternative) {
-            // A 1-account pool still deserves 1 bounded same-account recovery attempt
-            // for transient/empty/format errors; multi-account pools already tried >= 2 distinct accounts.
-            const canRetrySameAccount =
-              this.allowAutomaticRecovery &&
-              tried.size === 1 &&
-              sameAccountRetries < 1 &&
-              (SAME_ACCOUNT_RECOVERY_KINDS.has(automaticKind) || shortOutputRetry);
-            if (!canRetrySameAccount) throw error;
+          const decision = planRetry(
+            { error, kind, rawAutomaticKind, verifiedEmpty: isVerifiedEmptyResponse(error, model), explicitQuota: isExplicitQuotaFailure(error) },
+            { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, sameAccountRetries, triedCount: tried.size },
+            {
+              allowFailover: this.allowFailover,
+              allowQuotaFailover: this.allowQuotaFailover,
+              allowEmptyResponseFailover: this.allowEmptyResponseFailover,
+              allowAutomaticRecovery: this.allowAutomaticRecovery,
+              sameAccountRetryDelayMs: this.sameAccountRetryDelayMs,
+            },
+            { hasAlternative },
+          );
+          if (decision.action === 'stop') {
+            quotaFailures += decision.quotaFailuresDelta ?? 0;
+            throw error;
+          }
+          quotaFailures += decision.budgetDelta.quotaFailures;
+          emptyRecoveries += decision.budgetDelta.emptyRecoveries;
+          shortOutputRecoveries += decision.budgetDelta.shortOutputRecoveries;
+          toolProtocolRecoveries += decision.budgetDelta.toolProtocolRecoveries;
+          if (decision.nextRecoveryCode !== undefined) {
+            formatRecoveryCode = decision.nextRecoveryCode;
+            formatRecoveryReason = decision.nextRecoveryReason ?? null;
+          }
+          previous = { id: account.id, ...decision.metadata };
+          if (decision.action === 'retry_same') {
             sameAccountRetries++;
             sameAccountRetryId = account.id;
-            if (automaticKind === 'transport' && this.sameAccountRetryDelayMs > 0) {
-              retryDelayMs = this.sameAccountRetryDelayMs;
-            }
+            if (decision.delayMs > 0) retryDelayMs = decision.delayMs;
           }
         } finally { this.#releaseAccount(account.id, stat); }
       }

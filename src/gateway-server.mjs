@@ -122,6 +122,7 @@ try {
       origin,
       ready: app.overview().ready,
       toolProtocol: "prompt",
+      postToolIdleMs: app.provider.postToolIdleMs,
       postOutputIdleMs: app.provider.postOutputIdleMs,
     }),
   );
@@ -161,6 +162,7 @@ try {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
+  if (process.platform === "win32") process.on("SIGBREAK", onSignal);
 } catch (error) {
   const startupClose = await closeBounded(app, 7000);
   let startupUnlockFailed = false;

@@ -13,6 +13,254 @@ const quota = () => Object.assign(Error('Synthetic quota'), { code: 'NATIVE_QUOT
 const bad = '```tool_call\nnot json\n```';
 const send = (f, body = input) => f.api('/v1/chat/completions', { method: 'POST', body, headers });
 const options = { accountCount: 4, allowFailover: false, allowAutomaticRecovery: true };
+const incompleteHydrogenFrame = text => m(1003, m(1, Buffer.concat([
+  m(1, m(2, m(1, Buffer.from(text)))), v(9, 0), v(41, 1), v(42, 2),
+  m(30, Buffer.from('Used 4 Hydrogen High model')),
+])));
+
+for (const { route, persistent } of [
+  { route: 'responses', persistent: false },
+  { route: 'chat/completions', persistent: true },
+]) {
+  test(`${route}: stalled held text ${persistent ? 'stops after one retry' : 'recovers within the original deadline'}`, async t => {
+    const f = await fixture({ accountCount: 1 });
+    t.after(f.close);
+    f.store.data.settings.timeoutMs = 1200;
+    const budgets = [];
+    const held = 'Synthetic unfinished response.';
+    const incomplete = incompleteHydrogenFrame(held);
+    f.app.provider.openTurn = (_token, { signal, timeoutMs }) => {
+      budgets.push(timeoutMs);
+      const stalled = persistent || budgets.length === 1;
+      return {
+        events: (async function* () {
+          yield { type: 'headers', httpStatus: 200 };
+          if (stalled) {
+            yield { type: 'frame', bytes: incomplete };
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          } else {
+            yield { type: 'frame', bytes: textFrame('Recovered answer', 1, 2) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          }
+        })(),
+        cancel() {},
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false }),
+      };
+    };
+    const body = { model: 'gemini-hydrogen', stream: true, ...(route === 'responses'
+      ? { input: 'Synthetic lookup' } : { messages: [{ role: 'user', content: 'Synthetic lookup' }] }) };
+    const res = await f.api('/v1/' + route, { method: 'POST', body });
+    const text = await res.text();
+    assert.equal(res.status, persistent ? 422 : 200);
+    assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+    assert.equal(budgets.length, 2);
+    assert.ok(budgets[1] > 0 && budgets[1] < budgets[0]);
+    assert.equal(text.includes(held), false);
+    const row = f.app.overview().requests[0];
+    assert.deepEqual(row.providerFailures.map(failure => failure.nativeEvidence.timeoutSource),
+      Array(persistent ? 2 : 1).fill('held_text_idle'));
+    assert.ok(row.providerFailures[0].nativeEvidence.upstreamIdleMs >= 350);
+    if (persistent) {
+      const { error } = JSON.parse(text);
+      assert.equal(error.code, 'GENERATION_FAILED');
+      assert.equal(error.upstream_code, 'NATIVE_TURN_TIMEOUT');
+      assert.equal(res.headers.get('x-should-retry'), 'false');
+    } else {
+      assert.match(text, /Recovered answer/);
+      assert.match(text, /event: response\.completed/);
+    }
+  });
+}
+
+test('a stall after a delivered tool call keeps the turn deadline and cannot replay the call', async t => {
+  const f = await fixture({ accountCount: 2 });
+  t.after(f.close);
+  assert.equal(f.app.provider.postToolIdleMs, 90_000);
+  f.store.data.settings.timeoutMs = 1000;
+  f.app.provider.openTurn = (_token, { signal }) => ({
+    events: (async function* () {
+      yield { type: 'headers', httpStatus: 200 };
+      yield { type: 'frame', bytes: incompleteHydrogenFrame(toolBlock + '\n') };
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    })(),
+    cancel() {},
+  });
+  const res = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  const text = await res.text();
+  const row = f.app.overview().requests[0];
+  assert.equal(res.status, 200);
+  assert.match(text, /"name":"fixture_lookup"/);
+  assert.match(text, /"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.doesNotMatch(text, /\[DONE\]/);
+  assert.equal(row.providerAttempts, 1);
+  assert.equal(row.nativeEvidence.timeoutSource, 'turn_deadline');
+  assert.ok(row.nativeEvidence.upstreamIdleMs >= 900);
+});
+
+test('a tool call awaiting its final newline is protected from the held-text timer', async t => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1200;
+  const prefix = 'Checking.\n' + toolBlock;
+  f.app.provider.openTurn = () => ({
+    events: (async function* () {
+      yield { type: 'frame', bytes: incompleteHydrogenFrame(prefix) };
+      await new Promise(resolve => setTimeout(resolve, 500));
+      yield { type: 'frame', bytes: textFrame(prefix + '\n', 1, 2) };
+      yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+    })(),
+    cancel() {},
+  });
+  const res = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  assert.match(text, /"finish_reason":"tool_calls"/);
+  assert.match(text, /data: \[DONE\]/);
+  assert.equal(f.app.overview().requests[0].providerAttempts, 1);
+});
+
+for (const { model, mode, label, keepalive } of [
+  { model: 'gemini-neon', mode: 3, label: 'Neon' },
+  { model: 'gemini-hydrogen', mode: 1, label: 'Hydrogen' },
+  { model: 'gemini-hydrogen', mode: 1, label: 'Hydrogen', keepalive: true },
+]) test(`Chat: a ${label} stall before a caller tool retries with instructions to send the tool call first${keepalive ? ' after a comment-only keepalive' : ''}`, async t => {
+  const f = await fixture({ accountCount: 1, ...(keepalive ? { keepaliveHeadersDelayMs: 25 } : {}) });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1500;
+  const preamble = 'I will look that up now.';
+  const unfinished = m(1003, m(1, Buffer.concat([
+    m(1, m(2, m(1, Buffer.from(preamble)))), v(9, 0), v(41, mode), v(42, 2),
+    m(30, Buffer.from(`Used 4 ${label} High model`)),
+  ])));
+  const instructions = /If a caller tool is needed and allowed, emit its complete tool_call block before any progress message/;
+  f.app.provider.openTurn = (_token, options) => {
+    f.seen.push(options);
+    const sendCall = instructions.test(options.messages[0].content);
+    return {
+      events: (async function* () {
+        yield { type: 'headers', httpStatus: 200 };
+        if (!sendCall) {
+          yield { type: 'frame', bytes: unfinished };
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+          return;
+        }
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n', mode, 2) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+
+  const res = await send(f, { ...input, model, reasoning_effort: 'high', stream: true });
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  if (keepalive) assert.match(text, /^: keepalive\n\n/);
+  else assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+  assert.equal(f.app.overview().requests[0].providerAttempts, 2);
+  assert.equal(f.app.overview().requests[0].providerFailures[0].nativeEvidence.timeoutSource, 'held_text_idle');
+  assert.equal(f.seen.length, 2);
+  assert.ok(f.seen.every(turn => turn.modeCategory === mode && turn.thinkingLevel === 2));
+  assert.doesNotMatch(f.seen[0].messages[0].content, instructions);
+  assert.match(f.seen[1].messages[0].content, instructions);
+  assert.ok(f.seen[1].messages[0].content.includes(input.messages[0].content));
+  const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const calls = chunks.flatMap(chunk => chunk.choices[0]?.delta.tool_calls ?? []);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].function.name, 'fixture_lookup');
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'sample' });
+  assert.match(text, /"finish_reason":"tool_calls"/);
+  assert.match(text, /data: \[DONE\]/);
+  assert.ok(!text.includes(preamble));
+});
+
+for (const { held, persistent } of [
+  { held: 'text', persistent: false },
+  { held: 'tool', persistent: false },
+  { held: 'tool', persistent: true },
+]) test(`Chat: stalled Pi ${held} with 44 tools ${persistent ? 'stops without sending a tool' : 'recovers with a compact skill index'}`, async t => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.data.settings.timeoutMs = 1500;
+  const skillDescription = 'Full task description for the synthetic reporting skill.';
+  const skillLocation = '/fixtures/skills/reporting/SKILL.md';
+  const system = [
+    'Keep this unrelated system rule.',
+    '<skills>',
+    'The following skills provide specialized instructions for specific tasks.',
+    "Use the read tool to load a skill's file when the task matches its description.",
+    "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+    '',
+    '<available_skills>',
+    '  <skill>',
+    '    <name>reporting</name>',
+    `    <description>${skillDescription}</description>`,
+    `    <location>${skillLocation}</location>`,
+    '  </skill>',
+    '</available_skills>',
+    '</skills>',
+    'Keep this other unrelated system rule.',
+  ].join('\n');
+  const allTools = Array.from({ length: 44 }, (_, i) => ({
+    type: 'function', function: { ...tools[0].function, name: `fixture_lookup_${i}` },
+  }));
+  const heldOutput = held === 'tool'
+    ? toolBlock.replace('fixture_lookup', 'fixture_lookup_0').replace('sample', 'discarded')
+    : 'Hi! How can I help you today?';
+  const completedOutput = held === 'tool'
+    ? toolBlock.replace('fixture_lookup', 'fixture_lookup_0').replace('sample', 'recovered') + '\n'
+    : 'Hello! How can I help?';
+  const user = held === 'tool' ? 'Read the sample with fixture_lookup_0.' : 'HI';
+  f.app.provider.openTurn = (_token, options) => {
+    f.seen.push(options);
+    const prompt = options.messages[0].content;
+    return {
+      events: (async function* () {
+        yield { type: 'headers', httpStatus: 200 };
+        if (persistent || prompt.includes(skillDescription)) {
+          yield { type: 'frame', bytes: incompleteHydrogenFrame(heldOutput) };
+          await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+          return;
+        }
+        yield { type: 'frame', bytes: textFrame(completedOutput, 1, 2) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const res = await send(f, { model: 'gemini-hydrogen', reasoning_effort: 'high', stream: true,
+    messages: [{ role: 'system', content: system }, { role: 'user', content: user }], tools: allTools });
+  const text = await res.text();
+  assert.equal(res.status, persistent ? 422 : 200);
+  assert.equal(res.headers.get('x-gemini-provider-attempts'), '2');
+  assert.doesNotMatch(text, /discarded|Hi! How can I help you today\?/);
+  const row = f.app.overview().requests[0];
+  assert.deepEqual(row.providerFailures.map(failure => failure.nativeEvidence.timeoutSource),
+    Array(persistent ? 2 : 1).fill(`held_${held}_idle`));
+  if (persistent) {
+    assert.equal(JSON.parse(text).error.code, 'GENERATION_FAILED');
+    assert.equal(res.headers.get('x-should-retry'), 'false');
+    assert.equal(row.toolCalls, 0);
+  } else {
+    assert.match(text, /data: \[DONE\]/);
+    if (held === 'tool') {
+      assert.match(text, /"finish_reason":"tool_calls"/);
+      const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      const calls = chunks.flatMap(chunk => chunk.choices[0]?.delta.tool_calls ?? []);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].function.name, 'fixture_lookup_0');
+      assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'recovered' });
+    } else assert.match(text, /Hello! How can I help\?/);
+  }
+  const [first, retry] = f.seen.map(turn => turn.messages[0].content);
+  assert.ok(first.includes(skillDescription));
+  assert.ok(!retry.includes(skillDescription));
+  assert.ok(retry.includes(`reporting — ${skillLocation}`));
+  assert.ok(retry.includes('Keep this unrelated system rule.'));
+  assert.ok(retry.includes('Keep this other unrelated system rule.'));
+  assert.ok(retry.includes('[User]\n' + user));
+  assert.ok(allTools.every(tool => retry.includes(JSON.stringify(tool.function.name))));
+  assert.ok(f.seen.every(turn => turn.modeCategory === 1 && turn.thinkingLevel === 2));
+});
 
 test('reset, empty and bad tool JSON recover within one HTTP request and caller loop continues', async t => {
   const f = await fixture({ ...options, turns: [reset(), '', bad, toolBlock, 'Workflow completed.'] }); t.after(f.close);
@@ -28,6 +276,10 @@ test('reset, empty and bad tool JSON recover within one HTTP request and caller 
   assert.ok(f.seen.every(x => x.modeCategory === 3 && x.thinkingLevel === 2));
   assert.ok(f.seen[3].messages[0].content.includes('[Gateway automatic recovery:'));
   assert.ok(f.seen[3].messages[0].content.includes(input.messages[0].content));
+  assert.ok(
+    f.seen[3].messages[0].content.indexOf('[Gateway automatic recovery:') > f.seen[3].messages[0].content.indexOf(input.messages[0].content),
+    'recovery instruction must be appended at the tail of the flattened prompt rather than hoisted above long history',
+  );
   // Execute only the delivered, validated synthetic tool exactly once.
   let callerExecutions = 0; const call = message.tool_calls[0];
   assert.deepEqual(JSON.parse(call.function.arguments), { key: 'sample' }); callerExecutions++;
@@ -91,6 +343,21 @@ test('tool regeneration still enforces schemas, tool-choice and parallel restric
   const noTools = await fixture({ ...options, turns: [toolBlock, 'Answer without tools.'] }); t.after(noTools.close);
   const resultNone = await send(noTools, { ...input, tool_choice: 'none' }); assert.equal(resultNone.status, 200);
   assert.equal((await resultNone.json()).choices[0].message.tool_calls, undefined);
+});
+
+test('single-account Hydrogen Chat SSE regenerates an invalid tool argument before sending the call', async t => {
+  const f = await fixture({ accountCount: 1, allowAutomaticRecovery: true, turns: [toolBlock.replace('"sample"', '3'), toolBlock] });
+  t.after(f.close);
+  const response = await send(f, { ...input, model: 'gemini-hydrogen', stream: true });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-gemini-provider-attempts'), '2');
+  assert.equal(response.headers.get('x-gemini-recovery-errors'), 'TOOL_ARGUMENT_SCHEMA_MISMATCH');
+  const events = (await response.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const calls = events.flatMap(event => event.choices?.[0]?.delta?.tool_calls ?? []);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { key: 'sample' });
+  assert.ok(events.some(event => event.choices?.[0]?.finish_reason === 'tool_calls'));
+  assert.match(f.seen[1].messages[0].content, /Gateway automatic recovery/);
 });
 
 test('Responses SSE hides recoverable zero-output intermediate failures before any output commits', async t => {
@@ -188,8 +455,11 @@ test('boundary selection rechecks disabled and busy alternatives, even with extr
   const alternatives = f.store.data.accounts.filter(a => !failed.has(a.id));
   f.store.data.accounts.filter(a => failed.has(a.id)).forEach(a => { a.enabled = false; });
   alternatives[0].enabled = false; f.app.pool.stats(alternatives[1].id).inFlight = 2;
+  const timeoutMs = f.store.data.settings.timeoutMs;
+  f.store.data.settings.timeoutMs = 300;
   const unavailable = await send(f); assert.equal(unavailable.status, 503);
-  assert.equal((await unavailable.json()).error.code, 'NO_AVAILABLE_ACCOUNTS'); assert.equal(f.seen.length, 4);
+  assert.equal((await unavailable.json()).error.code, 'ACCOUNT_QUEUE_TIMEOUT'); assert.equal(f.seen.length, 4);
+  f.store.data.settings.timeoutMs = timeoutMs;
   f.app.pool.stats(alternatives[1].id).inFlight = 0; f.app.pool.allowAutomaticRecovery = false;
   const recovered = await send(f); assert.equal(recovered.status, 200); await recovered.text();
   assert.equal(f.app.overview().requests[0].accountId, alternatives[1].id); assert.equal(f.seen.length, 5);
@@ -227,7 +497,7 @@ for (const route of ['chat/completions', 'responses']) for (const kind of ['text
   const f = await fixture(options); t.after(f.close); let attempts = 0;
   const prefix = 'Accepted partial reply. ' + 'x'.repeat(2200);
   f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
-    yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock : prefix) };
+    yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock + '\n' : prefix) };
     throw reset();
   })(), cancel() {} }; };
   const body = route === 'responses' ? { model: input.model, input: 'Continue.', tools: tools.map(t => ({ type: 'function', ...t.function })), stream: true } : { ...input, stream: true };
@@ -608,4 +878,1031 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   assert.equal(downgradeRes.status, 502);
   assert.equal((await downgradeRes.json()).error.code, 'MODEL_DOWNGRADE_REJECTED');
   assert.equal(downgradeAttempts, 1);
+});
+
+test('mid-stream liveToolError stops promptly on post-tool stall or hallucination and caps tool_protocol recovery to 1 retry', async t => {
+  const badLine = '```tool_call\nnot json\n```\n';
+  const incompleteFrame = text => m(1003, m(1, Buffer.concat([
+    m(1, m(2, m(1, Buffer.from(text)))),
+    m(30, Buffer.from('Used 4 Neon High model')),
+    v(9, 0), v(41, 3), v(42, 2),
+  ])));
+
+  // 1. Upstream stalls after a broken tool_call without sending end: post_tool_error idle finishes quickly and retries.
+  const fStall = await fixture({ ...options, accountCount: 2 }); t.after(fStall.close);
+  fStall.app.provider.postToolIdleMs = 60;
+  let stallAttempts = 0;
+  let stallCancelled = false;
+  fStall.app.provider.openTurn = () => {
+    stallAttempts++;
+    if (stallAttempts === 1) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: incompleteFrame(badLine) };
+          await new Promise(() => {}); // deliberate stall
+        })(),
+        cancel() { stallCancelled = true; },
+      };
+    }
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const stallRes = await fStall.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(stallRes.status, 200);
+  assert.match(await stallRes.text(), /fixture_lookup/);
+  assert.equal(stallAttempts, 2);
+  assert.equal(stallCancelled, true);
+
+  // 2. Model hallucinates [Caller tool result] after a broken tool_call: cancels immediately and recovers on attempt 2.
+  const fHalluc = await fixture({ ...options, accountCount: 2 }); t.after(fHalluc.close);
+  let hallucAttempts = 0;
+  let hallucCancelled = false;
+  fHalluc.app.provider.openTurn = () => {
+    hallucAttempts++;
+    if (hallucAttempts === 1) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: incompleteFrame(badLine) };
+          yield { type: 'frame', bytes: incompleteFrame(badLine + '[Caller tool result]\n{"fake":true}') };
+          await new Promise(() => {}); // would stall if early-stop did not fire
+        })(),
+        cancel() { hallucCancelled = true; },
+      };
+    }
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const hallucRes = await fHalluc.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(hallucRes.status, 200);
+  assert.match(await hallucRes.text(), /fixture_lookup/);
+  assert.equal(hallucAttempts, 2);
+  assert.equal(hallucCancelled, true);
+
+  // 3. Persistent INVALID_TOOL_JSON fails fast after 3 attempts (1 initial + 2 recoveries) rather than burning 4 attempts.
+  const fPersist = await fixture({ ...options, accountCount: 4, turns: [badLine, badLine, badLine, toolBlock] });
+  t.after(fPersist.close);
+  const persistRes = await fPersist.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: false }, headers });
+  assert.equal(persistRes.status, 502);
+  assert.equal((await persistRes.json()).error.code, 'INVALID_TOOL_JSON');
+  assert.equal(fPersist.seen.length, 3);
+  assert.equal(fPersist.app.overview().requests[0].providerAttempts, 3);
+});
+
+test('deferred comment-only SSE keepalive headers prevent client header-timeout on slow buffered tool calls and preserve uncommitted retry safety', async t => {
+  const { default: OpenAI } = await import('openai');
+  const bigArg = 'x'.repeat(30000);
+  const bigToolBlock = '```tool_call\n' + JSON.stringify({ name: 'fixture_lookup', arguments: { key: bigArg } }) + '\n```\n';
+  const badLine = '```tool_call\nnot json\n```\n';
+
+  // 1. Chat SSE: slow 500ms 30KB tool call > 300ms OpenAI SDK timeout succeeds cleanly via comment-only keepalive headers.
+  const fSlow = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 60 });
+  t.after(fSlow.close);
+  fSlow.app.provider.openTurn = () => ({
+    events: (async function* () {
+      await new Promise(r => setTimeout(r, 500));
+      yield { type: 'frame', bytes: textFrame(bigToolBlock) };
+      yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+    })(),
+    cancel() {},
+  });
+  const slowClient = new OpenAI({ apiKey: fSlow.key.key, baseURL: fSlow.base + '/v1', timeout: 300, maxRetries: 0 });
+  const slowStream = await slowClient.chat.completions.create({
+    model: 'gemini-argon',
+    messages: [{ role: 'user', content: 'Generate large edit' }],
+    tools,
+    stream: true,
+  });
+  let slowArgs = '', slowFinish = null;
+  for await (const chunk of slowStream) {
+    const tc = chunk.choices?.[0]?.delta?.tool_calls?.[0];
+    if (tc?.function?.arguments) slowArgs += tc.function.arguments;
+    if (chunk.choices?.[0]?.finish_reason) slowFinish = chunk.choices[0].finish_reason;
+  }
+  assert.equal(slowFinish, 'tool_calls');
+  assert.equal(JSON.parse(slowArgs).key.length, 30000);
+
+  // 2. Chat SSE: retry after comment-only keepalive headers still recovers cleanly across 2 attempts > 300ms SDK timeout.
+  const fRetry = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 60 });
+  t.after(fRetry.close);
+  let retryAttempt = 0;
+  fRetry.app.provider.openTurn = () => {
+    const n = ++retryAttempt;
+    return {
+      events: (async function* () {
+        await new Promise(r => setTimeout(r, n === 1 ? 200 : 250));
+        yield { type: 'frame', bytes: textFrame(n === 1 ? badLine : bigToolBlock) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const retryClient = new OpenAI({ apiKey: fRetry.key.key, baseURL: fRetry.base + '/v1', timeout: 300, maxRetries: 0 });
+  const retryStream = await retryClient.chat.completions.create({
+    model: 'gemini-argon',
+    messages: [{ role: 'user', content: 'Generate large edit with recovery' }],
+    tools,
+    stream: true,
+  });
+  let retryArgs = '';
+  for await (const chunk of retryStream) {
+    const tc = chunk.choices?.[0]?.delta?.tool_calls?.[0];
+    if (tc?.function?.arguments) retryArgs += tc.function.arguments;
+  }
+  assert.equal(JSON.parse(retryArgs).key.length, 30000);
+  assert.equal(retryAttempt, 2);
+
+  // 3. Chat SSE: terminal zero-output errors after keepalive headers include request-known headers and stop_turn terminal metadata;
+  //    Responses SSE keeps deferring headers so Codex preserves its non-retryable HTTP 400 GENERATION_FAILED contract.
+  const fTerm = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 50 });
+  t.after(fTerm.close);
+  let termMode = 'invalid_tool';
+  fTerm.app.provider.openTurn = () => ({
+    events: (async function* () {
+      await new Promise(r => setTimeout(r, 100));
+      if (termMode === 'timeout') {
+        throw Object.assign(new Error('Synthetic transport timeout'), { code: 'NATIVE_TRANSPORT_TIMEOUT', status: 504 });
+      }
+      yield { type: 'frame', bytes: textFrame(badLine) };
+      yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+    })(),
+    cancel() {},
+  });
+  const termClient = new OpenAI({ apiKey: fTerm.key.key, baseURL: fTerm.base + '/v1', timeout: 500, maxRetries: 0 });
+  await assert.rejects(async () => {
+    const s = await termClient.chat.completions.create({
+      model: 'gemini-argon',
+      messages: [{ role: 'user', content: 'Always invalid tool JSON' }],
+      tools,
+      stream: true,
+    });
+    for await (const _chunk of s) {}
+  }, err => /INVALID_TOOL_JSON/.test(err.message));
+
+  // Verify request-known headers survive early keepalive flush and zero-output timeout carries terminal stop_turn semantics.
+  termMode = 'timeout';
+  const rawTimeoutRes = await fTerm.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Timeout after keepalive' }], max_tokens: 128, reasoning_effort: 'high', stream: true },
+  });
+  assert.equal(rawTimeoutRes.status, 200);
+  assert.equal(rawTimeoutRes.headers.get('x-gemini-keepalive-headers'), '1');
+  assert.equal(rawTimeoutRes.headers.get('x-gemini-provider-attempts'), null);
+  assert.equal(rawTimeoutRes.headers.get('x-gemini-failover-count'), null);
+  assert.equal(rawTimeoutRes.headers.get('x-gemini-token-limit'), 'not-enforced');
+  assert.equal(rawTimeoutRes.headers.get('x-gemini-ignored-parameters'), 'max_tokens');
+  assert.equal(rawTimeoutRes.headers.get('x-reasoning-effort'), 'high');
+  const rawTimeoutWire = await rawTimeoutRes.text();
+  assert.match(rawTimeoutWire, /: keepalive/);
+  const errLine = rawTimeoutWire.split('\n').find(l => l.startsWith('data: {'));
+  assert.ok(errLine);
+  const errPayload = JSON.parse(errLine.slice(6)).error;
+  assert.equal(errPayload.code, 'GENERATION_FAILED');
+  assert.equal(errPayload.terminal, true);
+  assert.equal(errPayload.retryable, false);
+  assert.equal(errPayload.client_action, 'stop_turn');
+  assert.equal(errPayload.upstream_code, 'NATIVE_TURN_TIMEOUT');
+
+  // Responses route does NOT flush keepalive headers early, preserving HTTP 400 + X-Should-Retry: false for Codex.
+  const responseTools = tools.map(item => ({ type: 'function', ...item.function }));
+  const respRes = await fTerm.api('/v1/responses', {
+    method: 'POST',
+    body: { model: 'gemini-argon', input: 'Timeout on responses', tools: responseTools, stream: true },
+  });
+  assert.equal(respRes.status, 400);
+  assert.equal(respRes.headers.get('x-should-retry'), 'false');
+  const respBody = await respRes.json();
+  assert.equal(respBody.error.code, 'GENERATION_FAILED');
+  assert.equal(respBody.error.client_action, 'stop_turn');
+});
+
+test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-frame hallucination, call+bad-call precedence, and shortOutput cap', async t => {
+  const badLine = '```tool_call\nnot json\n```\n';
+  const incompleteFrame = text => m(1003, m(1, Buffer.concat([
+    m(1, m(2, m(1, Buffer.from(text)))),
+    m(30, Buffer.from('Used 4 Neon High model')),
+    v(9, 0), v(41, 3), v(42, 2),
+  ])));
+
+  // 1. Real HTTP/2 server keeps stream open after bad tool frame (transport.getSafeStatus().ended === false):
+  //    post_tool_error early-stop must set toolErrorEarlyStop: true and STILL trigger tool_protocol recovery on attempt 2.
+  let h2Attempt = 0;
+  const openStreams = [];
+  const h2Server = http2.createServer();
+  h2Server.on('stream', stream => {
+    stream.on('error', () => {});
+    stream.resume();
+    stream.on('end', () => {
+      const n = ++h2Attempt;
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      if (n === 1) {
+        openStreams.push(stream);
+        stream.write(frameGrpcMessage(incompleteFrame(badLine)));
+        // Keep stream open without trailers/end so real transport.getSafeStatus().ended stays false.
+        return;
+      }
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(frameGrpcMessage(textFrame(toolBlock + '\n')));
+    });
+  });
+  await new Promise(r => h2Server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    for (const s of openStreams) try { s.close(); } catch {}
+    await new Promise(r => h2Server.close(r));
+  });
+  const connect = () => http2.connect(`http://127.0.0.1:${h2Server.address().port}`);
+  const fH2 = await fixture({ ...options, accountCount: 2 });
+  t.after(fH2.close);
+  fH2.app.provider.postToolIdleMs = 60;
+  fH2.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
+  const h2Res = await fH2.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(h2Res.status, 200);
+  assert.match(await h2Res.text(), /fixture_lookup/);
+  assert.equal(h2Attempt, 2);
+  const h2Row = fH2.app.overview().requests[0];
+  assert.equal(h2Row.providerAttempts, 2);
+  assert.equal(h2Row.providerFailures[0].code, 'INVALID_TOOL_JSON');
+  assert.equal(h2Row.providerFailures[0].nativeEvidence.wireEnded, false);
+  assert.equal(h2Row.providerFailures[0].nativeEvidence.toolErrorEarlyStop, true);
+
+  // 2. Same-frame [Caller tool result] right after broken tool_call cancels immediately without waiting for postToolIdleMs.
+  const fSameFrame = await fixture({ ...options, accountCount: 2 }); t.after(fSameFrame.close);
+  fSameFrame.app.provider.postToolIdleMs = 5000;
+  let sameAttempts = 0, sameCancelled = false;
+  fSameFrame.app.provider.openTurn = () => {
+    sameAttempts++;
+    if (sameAttempts === 1) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: incompleteFrame(badLine + '[Caller tool result]\n{"fake":true}') };
+          await new Promise(() => {});
+        })(),
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 120 }),
+        cancel() { sameCancelled = true; },
+      };
+    }
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const t0 = Date.now();
+  const sameRes = await fSameFrame.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(sameRes.status, 200);
+  assert.match(await sameRes.text(), /fixture_lookup/);
+  assert.equal(sameAttempts, 2);
+  assert.equal(sameCancelled, true);
+  assert.ok(Date.now() - t0 < 2000, 'same-frame hallucination must cancel immediately without waiting 5s');
+
+  // 3. Valid call #1 committed in frame 1 + bad call #2 in frame 2 + stall must surface INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) with call #1 preserved.
+  const fMixed = await fixture({ ...options, accountCount: 2 }); t.after(fMixed.close);
+  fMixed.app.provider.postToolIdleMs = 60;
+  let mixedAttempts = 0;
+  fMixed.app.provider.openTurn = () => {
+    mixedAttempts++;
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: incompleteFrame(toolBlock + '\n') };
+        yield { type: 'frame', bytes: incompleteFrame(toolBlock + '\n' + badLine) };
+        await new Promise(() => {});
+      })(),
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 180 }),
+      cancel() {},
+    };
+  };
+  const mixedRes = await fMixed.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(mixedRes.status, 200);
+  const mixedWire = await mixedRes.text();
+  assert.match(mixedWire, /fixture_lookup/);
+  assert.match(mixedWire, /INVALID_TOOL_JSON/);
+  assert.doesNotMatch(mixedWire, /NATIVE_TURN_TIMEOUT/);
+  assert.equal(mixedAttempts, 1);
+
+  // 4. Held <2KB prefix in frame 1 + bad tool call in frame 2 + HTTP 200 end without grpc-status on attempt 3
+  //    (exercising shortOutput=true when automaticRecoveryKind returns null) must still stop at 3 attempts (2 retries).
+  const fCap = await fixture({ ...options, accountCount: 4 });
+  t.after(fCap.close);
+  let capAttempts = 0;
+  fCap.app.provider.openTurn = () => {
+    capAttempts++;
+    if (capAttempts <= 2) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: textFrame(badLine) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+        cancel() {},
+      };
+    }
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: incompleteFrame('Short prefix\n') };
+        yield { type: 'frame', bytes: textFrame('Short prefix\n' + badLine) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: null };
+      })(),
+      cancel() {},
+    };
+  };
+  const capRes = await fCap.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(capRes.status, 200);
+  const capWire = await capRes.text();
+  assert.match(capWire, /INVALID_TOOL_JSON/);
+  assert.equal(capAttempts, 3);
+  assert.equal(fCap.app.overview().requests[0].providerAttempts, 3);
+
+  // 5. Real HTTP/2 completed=true bad tool call with NO trailers/END_STREAM still recovers on attempt 2 with wireEnded=false.
+  let h2CompAttempt = 0;
+  const openCompStreams = [];
+  const h2CompServer = http2.createServer();
+  h2CompServer.on('stream', stream => {
+    stream.on('error', () => {});
+    stream.resume();
+    stream.on('end', () => {
+      const n = ++h2CompAttempt;
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+      if (n === 1) {
+        openCompStreams.push(stream);
+        stream.write(frameGrpcMessage(textFrame(badLine))); // completed=true, stream kept open
+        return;
+      }
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      stream.end(frameGrpcMessage(textFrame(toolBlock + '\n')));
+    });
+  });
+  await new Promise(r => h2CompServer.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    for (const s of openCompStreams) try { s.close(); } catch {}
+    await new Promise(r => h2CompServer.close(r));
+  });
+  const fH2Comp = await fixture({ ...options, accountCount: 2 });
+  t.after(fH2Comp.close);
+  fH2Comp.app.provider.postCompleteGraceMs = 40;
+  fH2Comp.app.provider.postToolIdleMs = 60;
+  fH2Comp.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect: () => http2.connect(`http://127.0.0.1:${h2CompServer.address().port}`) });
+  const h2CompRes = await fH2Comp.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(h2CompRes.status, 200);
+  assert.match(await h2CompRes.text(), /fixture_lookup/);
+  assert.equal(h2CompAttempt, 2);
+  const h2CompFail = fH2Comp.app.overview().requests[0].providerFailures[0];
+  assert.equal(h2CompFail.code, 'INVALID_TOOL_JSON');
+  assert.equal(h2CompFail.nativeEvidence.wireEnded, false);
+  assert.equal(h2CompFail.nativeEvidence.modelCompleted, true);
+  assert.equal(h2CompFail.nativeEvidence.toolErrorEarlyStop, true);
+
+  // 6. Closed bad tool block WITHOUT trailing LF recovers via post_tool_error, while still-streaming (unclosed) valid tool call is NOT falsely killed.
+  const badNoLf = '```tool_call\nnot json\n```';
+  const fNoLf = await fixture({ ...options, accountCount: 2 }); t.after(fNoLf.close);
+  fNoLf.app.provider.postToolIdleMs = 60;
+  let noLfAttempts = 0;
+  fNoLf.app.provider.openTurn = () => {
+    noLfAttempts++;
+    if (noLfAttempts === 1) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: incompleteFrame(badNoLf) };
+          await new Promise(() => {});
+        })(),
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 80 }),
+        cancel() {},
+      };
+    }
+    return {
+      events: (async function* () {
+        const part1 = '```tool_call\n{"name":"fixture_lookup","arguments":';
+        yield { type: 'frame', bytes: incompleteFrame(part1) };
+        await new Promise(r => setTimeout(r, 120)); // > postToolIdleMs (60ms): must NOT be killed while still open
+        yield { type: 'frame', bytes: textFrame(part1 + '{"key":"slow_ok"}}\n```\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const noLfRes = await fNoLf.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(noLfRes.status, 200);
+  assert.match(await noLfRes.text(), /slow_ok/);
+  assert.equal(noLfAttempts, 2);
+
+  // 7. Same-frame [Caller tool result] followed by a fenced code block still triggers immediate early-stop via exact postFenceOffset.
+  const fFenceTail = await fixture({ ...options, accountCount: 2 }); t.after(fFenceTail.close);
+  fFenceTail.app.provider.postToolIdleMs = null; // no idle timer; must cancel via postFenceOffset marker check
+  let fenceAttempts = 0, fenceCancelled = false;
+  fFenceTail.app.provider.openTurn = () => {
+    fenceAttempts++;
+    if (fenceAttempts === 1) {
+      return {
+        events: (async function* () {
+          yield { type: 'frame', bytes: incompleteFrame(badLine + '[Caller tool result]\n```js\nconst x = 1;\n```\n') };
+          await new Promise(() => {});
+        })(),
+        getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 150 }),
+        cancel() { fenceCancelled = true; },
+      };
+    }
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() {},
+    };
+  };
+  const fenceRes = await fFenceTail.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
+  assert.equal(fenceRes.status, 200);
+  assert.match(await fenceRes.text(), /fixture_lookup/);
+  assert.equal(fenceAttempts, 2);
+  assert.equal(fenceCancelled, true);
+
+  // 8. SERVER_SHUTDOWN after keepalive headers preserves retryable: true (never marked stop_turn).
+  const fShut = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
+  let releaseShut;
+  fShut.app.provider.openTurn = (_token, opts) => ({
+    events: (async function* () {
+      await new Promise((resolve, reject) => {
+        releaseShut = resolve;
+        const onAbort = () => reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 }));
+        if (opts?.signal?.aborted) return onAbort();
+        opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    })(),
+    cancel() { releaseShut?.(); },
+  });
+  let shutClosing;
+  try {
+    const shutRes = await fShut.api('/v1/chat/completions', {
+      method: 'POST',
+      body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Shutdown during keepalive' }], stream: true },
+    });
+    assert.equal(shutRes.status, 200);
+    shutClosing = fShut.close();
+    const shutWire = await shutRes.text();
+    assert.match(shutWire, /: keepalive/);
+    const shutErrLine = shutWire.split('\n').find(l => l.startsWith('data: {'));
+    assert.ok(shutErrLine);
+    const shutErr = JSON.parse(shutErrLine.slice(6)).error;
+    assert.equal(shutErr.code, 'SERVER_SHUTDOWN');
+    assert.equal(shutErr.retryable, true);
+    assert.equal(shutErr.terminal, undefined);
+    assert.equal(shutErr.client_action, undefined);
+    assert.match(shutErr.message, /SERVER_SHUTDOWN/);
+  } finally {
+    releaseShut?.();
+    await (shutClosing ?? fShut.close());
+  }
+
+  // 9. Repeated no-op / duplicate-text frames after output stops must NOT reset post_output or post_tool idle timers.
+  const fNoop = await fixture({ ...options, accountCount: 2 }); t.after(fNoop.close);
+  fNoop.app.provider.postOutputIdleMs = 90;
+  let noopCancelled = false;
+  fNoop.app.provider.openTurn = () => ({
+    events: (async function* () {
+      const doneText = 'Finished answer ready to deliver.';
+      yield { type: 'frame', bytes: incompleteFrame(doneText) };
+      // Emit duplicate/metadata frames every 30ms (< 90ms idle) that previously reset postOutputIdleMs forever.
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 30));
+        yield { type: 'frame', bytes: incompleteFrame(doneText) };
+      }
+    })(),
+    cancel() { noopCancelled = true; },
+  });
+  const tNoop = Date.now();
+  const noopRes = await fNoop.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Answer cleanly' }], stream: true },
+    headers,
+  });
+  assert.equal(noopRes.status, 200);
+  const noopWire = await noopRes.text();
+  assert.match(noopWire, /Finished answer ready to deliver/);
+  assert.match(noopWire, /data: \[DONE\]/);
+  assert.equal(noopCancelled, true);
+  assert.ok(Date.now() - tNoop < 600, `no-op frames must not extend 90ms postOutputIdleMs (took ${Date.now() - tNoop}ms)`);
+
+  // 10. tool_choice: 'required' (and named function) with a preamble that pauses > postToolIdleMs
+  //     before emitting a valid tool_call MUST NOT be falsely classified as closed_tool_error.
+  for (const tc of ['required', { type: 'function', function: { name: 'fixture_lookup' } }]) {
+    const fReq = await fixture({ ...options, accountCount: 2 }); t.after(fReq.close);
+    fReq.app.provider.postToolIdleMs = 60;
+    fReq.app.provider.postOutputIdleMs = 60;
+    let reqAttempts = 0, reqEnded = false, reqCancelledEarly = false;
+    fReq.app.provider.openTurn = () => {
+      reqAttempts++;
+      return {
+        events: (async function* () {
+          const preamble = 'Let me check that for you first.\n';
+          yield { type: 'frame', bytes: incompleteFrame(preamble) };
+          await new Promise(r => setTimeout(r, 160));
+          yield { type: 'frame', bytes: textFrame(preamble + toolBlock + '\n') };
+          reqEnded = true;
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+        cancel() { if (!reqEnded) reqCancelledEarly = true; },
+      };
+    };
+    const reqRes = await fReq.api('/v1/chat/completions', {
+      method: 'POST',
+      body: { ...input, tool_choice: tc, stream: true },
+      headers,
+    });
+    assert.equal(reqRes.status, 200);
+    assert.match(await reqRes.text(), /fixture_lookup/);
+    assert.equal(reqAttempts, 1, 'valid preamble before required tool_choice must succeed on attempt 1');
+    assert.equal(reqCancelledEarly, false);
+  }
+
+  // 11. 1st valid tool call followed by a 2nd closed bad tool block WITHOUT trailing LF (no END_STREAM)
+  //     reports INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) promptly via post_tool_error.
+  const fSecondBad = await fixture({ ...options, accountCount: 2 }); t.after(fSecondBad.close);
+  fSecondBad.app.provider.postToolIdleMs = 70;
+  let secondBadAttempts = 0;
+  fSecondBad.app.provider.openTurn = () => {
+    secondBadAttempts++;
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: incompleteFrame(toolBlock + '\n') };
+        await new Promise(r => setTimeout(r, 15));
+        yield { type: 'frame', bytes: incompleteFrame(toolBlock + '\n```tool_call\n{"name":"fixture_lookup","arguments":bad}\n```') };
+        await new Promise(() => {});
+      })(),
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 180 }),
+      cancel() {},
+    };
+  };
+  const secondBadRes = await fSecondBad.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { ...input, stream: false },
+    headers,
+  });
+  // 1st valid call already arrived (committed); 2nd bad block without trailing LF surfaces INVALID_TOOL_JSON
+  // (never NATIVE_TURN_TIMEOUT) and preserves committed-output no-retry (1 attempt).
+  assert.equal(secondBadRes.status, 200);
+  const secondBadBody = await secondBadRes.json();
+  assert.equal(secondBadBody.status, 'incomplete');
+  assert.equal(secondBadBody.incomplete_details?.code, 'INVALID_TOOL_JSON');
+  assert.equal(secondBadBody.error?.code, 'INVALID_TOOL_JSON');
+  assert.equal(secondBadBody.choices?.[0]?.message?.tool_calls?.[0]?.function?.name, 'fixture_lookup');
+  assert.equal(secondBadAttempts, 1);
+
+  // 12. postToolIdleMs: null + postCompleteGraceMs > 0 with completed=true bad tool call (no END_STREAM)
+  //     still uses postCompleteGraceMs (shortest enabled deadline) and recovers via tool_protocol.
+  const fNullToolIdle = await fixture({ ...options, accountCount: 2 }); t.after(fNullToolIdle.close);
+  fNullToolIdle.app.provider.postToolIdleMs = null;
+  fNullToolIdle.app.provider.postCompleteGraceMs = 70;
+  let nullToolAttempts = 0;
+  fNullToolIdle.app.provider.openTurn = () => {
+    const n = ++nullToolAttempts;
+    return {
+      events: (async function* () {
+        if (n === 1) {
+          yield { type: 'frame', bytes: textFrame(badLine) };
+          await new Promise(() => {});
+        }
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n') };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: null, ended: false, receivedBytes: 120 }),
+      cancel() {},
+    };
+  };
+  const tNullIdle = Date.now();
+  const nullIdleRes = await fNullToolIdle.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { ...input, stream: true },
+    headers,
+  });
+  assert.equal(nullIdleRes.status, 200);
+  assert.match(await nullIdleRes.text(), /fixture_lookup/);
+  assert.equal(nullToolAttempts, 2);
+  assert.ok(Date.now() - tNullIdle < 1000);
+
+  // 13. Reverse order tool-error cap: Attempt 1 uses shortOutputRetry (bad tool JSON + short prefix + missing grpc-status);
+  //     Attempts 2 & 3 have full trailers + bad tool JSON -> MUST NOT trigger a 4th attempt via tool_protocol.
+  const fRevCap = await fixture({ ...options, accountCount: 4 }); t.after(fRevCap.close);
+  fRevCap.app.provider.postToolIdleMs = 60;
+  let revCapAttempts = 0;
+  fRevCap.app.provider.openTurn = () => {
+    const n = ++revCapAttempts;
+    return {
+      events: (async function* () {
+        // Frame 1 delivers a held <2KB prefix so delivery.retryableShortfall is true.
+        yield { type: 'frame', bytes: incompleteFrame('Short prefix\n') };
+        // Frame 2 appends the bad tool block with completed=true; Attempt 1 omits grpc-status
+        // so automaticRecoveryKind() is null and shortOutputRetry runs (consuming 1 of the 2 shared tool-error retries).
+        yield { type: 'frame', bytes: textFrame('Short prefix\n' + badLine) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: n === 1 ? null : 0 };
+      })(),
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: n === 1 ? null : 0, ended: true, receivedBytes: 100 }),
+      cancel() {},
+    };
+  };
+  const revCapRes = await fRevCap.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { ...input, stream: true },
+    headers,
+  });
+  assert.equal(revCapRes.status, 200);
+  assert.match(await revCapRes.text(), /INVALID_TOOL_JSON/);
+  assert.equal(revCapAttempts, 3, 'shortOutputRetry on attempt 1 tool error must share the 2-retry cap with tool_protocol');
+
+  // 14. Keepalive + NATIVE_QUOTA_INSUFFICIENT and Keepalive + short unreleased prefix + SERVER_SHUTDOWN both emit retryable: true.
+  const fQuotaInsuff = await fixture({ ...options, accountCount: 1, keepaliveHeadersDelayMs: 40 });
+  t.after(fQuotaInsuff.close);
+  const quotaDowngradeFrame = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from('Do not release')))), v(9, 1), v(11, 1), v(31, 8), v(41, 6), v(42, 1)])));
+  fQuotaInsuff.app.provider.openTurn = () => ({
+    events: (async function* () {
+      await new Promise(r => setTimeout(r, 90));
+      yield { type: 'frame', bytes: quotaDowngradeFrame };
+    })(),
+    cancel() {},
+  });
+  const qInsuffRes = await fQuotaInsuff.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Quota insufficient after keepalive' }], stream: true },
+  });
+  assert.equal(qInsuffRes.status, 200);
+  const qInsuffWire = await qInsuffRes.text();
+  const qInsuffErr = JSON.parse(qInsuffWire.split('\n').find(l => l.startsWith('data: {')).slice(6)).error;
+  assert.equal(qInsuffErr.code, 'NATIVE_QUOTA_INSUFFICIENT');
+  assert.equal(qInsuffErr.retryable, true);
+  assert.equal(qInsuffErr.terminal, undefined);
+
+  const fShutPrefix = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
+  let releaseShutPrefix, markPrefixYielded;
+  const prefixYielded = new Promise(r => { markPrefixYielded = r; });
+  fShutPrefix.app.provider.openTurn = (_token, opts) => ({
+    events: (async function* () {
+      await new Promise(r => setTimeout(r, 55));
+      yield { type: 'frame', bytes: incompleteFrame('Tiny held prefix') };
+      await new Promise(r => setImmediate(r));
+      markPrefixYielded();
+      await new Promise((resolve, reject) => {
+        releaseShutPrefix = resolve;
+        const onAbort = () => reject(Object.assign(new Error('fixture'), { code: 'REQUEST_CANCELLED', status: 499 }));
+        if (opts?.signal?.aborted) return onAbort();
+        opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    })(),
+    cancel() { releaseShutPrefix?.(); },
+  });
+  let shutPrefixClosing;
+  try {
+    const spRes = await fShutPrefix.api('/v1/chat/completions', {
+      method: 'POST',
+      body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Shutdown with held prefix' }], stream: true },
+    });
+    assert.equal(spRes.status, 200);
+    await prefixYielded;
+    shutPrefixClosing = fShutPrefix.close();
+    const spWire = await spRes.text();
+    assert.match(spWire, /Tiny held prefix/, 'SSE must include the held prefix to prove non-zero-output branch');
+    const spErrLine = spWire.split('\n').filter(l => l.startsWith('data: {')).find(l => l.includes('SERVER_SHUTDOWN'));
+    assert.ok(spErrLine);
+    const spErr = JSON.parse(spErrLine.slice(6)).error;
+    assert.equal(spErr.code, 'SERVER_SHUTDOWN');
+    assert.equal(spErr.retryable, true);
+    assert.equal(spErr.terminal, undefined);
+  } finally {
+    releaseShutPrefix?.();
+    await (shutPrefixClosing ?? fShutPrefix.close());
+  }
+
+  // 15. 1st valid tool call followed by a 2nd still-streaming open tool block (TRUNCATED_TOOL_CALL)
+  //     pausing > postToolIdleMs MUST NOT trip post_tool timeout; both calls succeed on attempt 1.
+  const fSecondStreaming = await fixture({ ...options, accountCount: 2 }); t.after(fSecondStreaming.close);
+  fSecondStreaming.app.provider.postToolIdleMs = 60;
+  let secondStreamAttempts = 0, secondStreamEnded = false, secondStreamCancelledEarly = false;
+  const secondToolBlock = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":"second_sample"}}\n```';
+  fSecondStreaming.app.provider.openTurn = () => {
+    secondStreamAttempts++;
+    return {
+      events: (async function* () {
+        yield { type: 'frame', bytes: incompleteFrame(toolBlock + '\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"sec') };
+        await new Promise(r => setTimeout(r, 160));
+        yield { type: 'frame', bytes: textFrame(toolBlock + '\n' + secondToolBlock + '\n') };
+        secondStreamEnded = true;
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+      cancel() { if (!secondStreamEnded) secondStreamCancelledEarly = true; },
+    };
+  };
+  const secondStreamRes = await fSecondStreaming.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { ...input, stream: true },
+    headers,
+  });
+  assert.equal(secondStreamRes.status, 200);
+  const secondStreamWire = await secondStreamRes.text();
+  const streamedCalls = new Map();
+  for (const line of secondStreamWire.split('\n')) {
+    if (!line.startsWith('data: {')) continue;
+    for (const tc of JSON.parse(line.slice(6)).choices?.[0]?.delta?.tool_calls ?? []) {
+      const entry = streamedCalls.get(tc.index) ?? { name: '', args: '' };
+      if (tc.function?.name) entry.name += tc.function.name;
+      if (tc.function?.arguments) entry.args += tc.function.arguments;
+      streamedCalls.set(tc.index, entry);
+    }
+  }
+  const deliveredCalls = [...streamedCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => ({
+    name: v.name,
+    key: JSON.parse(v.args).key,
+  }));
+  assert.deepEqual(deliveredCalls, [
+    { name: 'fixture_lookup', key: 'sample' },
+    { name: 'fixture_lookup', key: 'second_sample' },
+  ]);
+  assert.equal(secondStreamAttempts, 1, 'slow 2nd streaming tool call must succeed on attempt 1');
+  assert.equal(secondStreamCancelledEarly, false);
+});
+
+test('pure refactored units: selectIdleDeadline, planRetry, wirePhase/attemptDisposition/classifyInterruptEnding, and targeted toolRecoveryInstruction', async () => {
+  const { selectIdleDeadline } = await import('../src/native-provider.mjs');
+  const { planRetry } = await import('../src/gateway/pool.mjs');
+  const { createResponseDelivery, classifyInterruptEnding } = await import('../src/gateway/response-delivery.mjs');
+
+  // 1. selectIdleDeadline: strict priority & null non-fallthrough
+  const now = 10_000;
+  assert.deepEqual(selectIdleDeadline({ verified: false, cleanOutput: true, postOutputIdleMs: 100 }, now), { kind: null, ms: null });
+  // Higher-priority modelComplete + hasText with postCompleteGraceMs: null MUST NOT fall through to post_tool or post_output
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: true,
+    modelCompleteAt: 9_900,
+    postCompleteGraceMs: null,
+    hasText: true,
+    hasLiveCalls: true,
+    streamingTool: false,
+    postToolIdleMs: 50,
+    cleanOutput: true,
+    postOutputIdleMs: 50,
+    lastTextProgressAt: 9_900,
+  }, now), { kind: 'post_complete', ms: null });
+  // streamingTool blocks post_tool even when hasLiveCalls is true
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    modelCompleteAt: null,
+    postCompleteGraceMs: 100,
+    hasText: true,
+    hasLiveCalls: true,
+    streamingTool: true,
+    postToolIdleMs: 50,
+    cleanOutput: false,
+    postOutputIdleMs: 100,
+    lastTextProgressAt: 9_990,
+  }, now), { kind: null, ms: null });
+  // post_tool_error picks min(toolErrorRemaining, completeRemaining)
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: true,
+    hasClosedToolError: false,
+    liveToolErrorDeadline: 10_400,
+    modelComplete: true,
+    modelCompleteAt: 9_950,
+    postCompleteGraceMs: 100,
+    postToolIdleMs: 500,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: false,
+    postOutputIdleMs: 100,
+    lastTextProgressAt: 9_900,
+  }, now), { kind: 'post_tool_error', ms: 50 });
+
+  // Issue #9: awaitingOptionalTool uses postOutputToolIdleMs anchored on lastGenerationProgressAt,
+  // bounded by maxPostOutputThoughtHoldMs anchored on lastTextProgressAt; null disables cleanly.
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: true,
+    awaitingOptionalTool: true,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: 45_000,
+    maxPostOutputThoughtHoldMs: 135_000,
+    lastTextProgressAt: 0,
+    lastGenerationProgressAt: 8_000,
+  }, now), { kind: 'post_output', ms: 43_000 });
+  // Thought-only progress cap bounds awaitingOptionalTool from lastTextProgressAt
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: true,
+    awaitingOptionalTool: true,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: 45_000,
+    maxPostOutputThoughtHoldMs: 12_000,
+    lastTextProgressAt: 0,
+    lastGenerationProgressAt: 9_000,
+  }, now), { kind: 'post_output', ms: 2_000 });
+  // postOutputToolIdleMs: null preserves null disable semantics
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: true,
+    awaitingOptionalTool: true,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: null,
+    lastTextProgressAt: 0,
+    lastGenerationProgressAt: 9_000,
+  }, now), { kind: 'post_output', ms: null });
+  // Non-tool turns (awaitingOptionalTool: false) ignore postOutputToolIdleMs and lastGenerationProgressAt
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: true,
+    awaitingOptionalTool: false,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: 45_000,
+    lastTextProgressAt: 0,
+    lastGenerationProgressAt: 9_500,
+  }, now), { kind: 'post_output', ms: 5_000 });
+  // post_tool and post_complete ignore lastGenerationProgressAt (thoughts never extend completed or post-tool clocks)
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: false,
+    hasText: true,
+    hasLiveCalls: true,
+    streamingTool: false,
+    postToolIdleMs: 6_000,
+    cleanOutput: false,
+    awaitingOptionalTool: false,
+    lastTextProgressAt: 5_000,
+    lastGenerationProgressAt: 9_900,
+  }, now), { kind: 'post_tool', ms: 1_000 });
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: true,
+    modelCompleteAt: 8_500,
+    postCompleteGraceMs: 2_000,
+    hasText: true,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: true,
+    awaitingOptionalTool: true,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: 45_000,
+    lastTextProgressAt: 5_000,
+    lastGenerationProgressAt: 9_900,
+  }, now), { kind: 'post_complete', ms: 500 });
+  // Pre-text frames carrying modelComplete=true with empty text (hasText: false) MUST NOT arm
+  // the 2s post_complete kill switch; Gemini App emits field 9=1 on intermediate pre-text frames.
+  assert.deepEqual(selectIdleDeadline({
+    verified: true,
+    hasLiveToolError: false,
+    hasClosedToolError: false,
+    modelComplete: true,
+    modelCompleteAt: 8_500,
+    postCompleteGraceMs: 2_000,
+    hasText: false,
+    hasLiveCalls: false,
+    streamingTool: false,
+    cleanOutput: false,
+    awaitingOptionalTool: true,
+    postOutputIdleMs: 15_000,
+    postOutputToolIdleMs: 45_000,
+    lastTextProgressAt: null,
+    lastGenerationProgressAt: null,
+  }, now), { kind: null, ms: null });
+
+  // 2. planRetry: shortOutputRetry blocks auth/precondition/downgrade/unpermitted-quota while keeping 1-time short-fragment replacement
+  const shortOutAuth = {
+    error: Object.assign(new Error('auth'), { code: 'NATIVE_PERMISSION_OR_AUTH', status: 403, shortOutput: true }),
+    kind: 'auth',
+    rawAutomaticKind: null,
+    verifiedEmpty: false,
+    explicitQuota: false,
+  };
+  const shortOutQuota = {
+    error: Object.assign(new Error('quota'), { code: 'NATIVE_QUOTA_EXHAUSTED', status: 429, shortOutput: true }),
+    kind: 'quota',
+    rawAutomaticKind: null,
+    verifiedEmpty: false,
+    explicitQuota: true,
+  };
+  const shortOutReset = {
+    error: Object.assign(new Error('drop'), { code: 'NATIVE_STREAM_RESET', shortOutput: true }),
+    kind: 'other',
+    rawAutomaticKind: null,
+    verifiedEmpty: false,
+    explicitQuota: false,
+  };
+  const freshLedger = { attempt: 0, maxAttempts: 4, quotaFailures: 0, emptyRecoveries: 0, shortOutputRecoveries: 0, toolProtocolRecoveries: 0, triedCount: 1, sameAccountRetries: 0 };
+  const allOff = { allowFailover: false, allowQuotaFailover: false, allowEmptyResponseFailover: false, allowAutomaticRecovery: false, sameAccountRetryDelayMs: 0 };
+  assert.equal(planRetry(shortOutAuth, freshLedger, { ...allOff, allowAutomaticRecovery: true }, { hasAlternative: true }).action, 'stop');
+  assert.equal(planRetry(shortOutQuota, freshLedger, allOff, { hasAlternative: true }).action, 'stop');
+  assert.equal(planRetry(shortOutReset, freshLedger, allOff, { hasAlternative: true }).action, 'try_alternative');
+  assert.equal(planRetry(shortOutReset, { ...freshLedger, shortOutputRecoveries: 1 }, allOff, { hasAlternative: true }).action, 'stop');
+  // Tool-error shortOutputRetry shares the 2-retry toolProtocolRecoveries cap and forwards toolProtocolReason
+  const toolFailure = {
+    error: Object.assign(new Error('bad json'), { code: 'INVALID_TOOL_JSON', toolProtocolReason: 'raw_newline_in_string', shortOutput: true }),
+    kind: 'other',
+    rawAutomaticKind: 'tool_protocol',
+    verifiedEmpty: false,
+    explicitQuota: false,
+  };
+  const plannedTool = planRetry(toolFailure, freshLedger, { ...allOff, allowAutomaticRecovery: true }, { hasAlternative: true });
+  assert.equal(plannedTool.action, 'try_alternative');
+  assert.equal(plannedTool.budgetDelta.toolProtocolRecoveries, 1);
+  assert.equal(plannedTool.budgetDelta.shortOutputRecoveries, 1);
+  assert.equal(plannedTool.nextRecoveryCode, 'INVALID_TOOL_JSON');
+  assert.equal(plannedTool.nextRecoveryReason, 'raw_newline_in_string');
+  assert.equal(
+    planRetry(toolFailure, { ...freshLedger, toolProtocolRecoveries: 2 }, { ...allOff, allowAutomaticRecovery: true }, { hasAlternative: true }).action,
+    'stop',
+  );
+
+  // 3. Monotonic wirePhase, attemptDisposition(), and classifyInterruptEnding()
+  const chunks = [];
+  const fakeRes = {
+    headersSent: false,
+    destroyed: false,
+    writableEnded: false,
+    writableNeedDrain: false,
+    writeHead() { this.headersSent = true; },
+    write(c) { chunks.push(c); return true; },
+    end(c) { if (c) chunks.push(c); this.writableEnded = true; },
+    on() {},
+    once() {},
+    off() {},
+  };
+  const delivery = createResponseDelivery(fakeRes, {
+    route: 'chat',
+    stream: true,
+    model: 'gemini-argon',
+    thinkingLevel: 2,
+    promptChars: 10,
+    deferEmptyStart: true,
+    keepaliveMs: 0,
+    keepaliveHeadersDelayMs: 0,
+  });
+  assert.equal(delivery.wirePhase, 'pending');
+  await delivery.accept({ content: 'tiny prefix' });
+  assert.equal(delivery.wirePhase, 'pending');
+  assert.deepEqual(delivery.attemptDisposition(new Error('drop')), { replayBlocked: false, shortOutput: true });
+  delivery.discard();
+  assert.equal(delivery.wirePhase, 'pending');
+  await delivery.accept({ content: 'x'.repeat(2100) });
+  assert.equal(delivery.wirePhase, 'events_started');
+  assert.deepEqual(delivery.attemptDisposition(new Error('drop')), { replayBlocked: true, shortOutput: false });
+  const interrupt = classifyInterruptEnding({
+    route: 'chat',
+    wirePhase: 'comments_only',
+    publishedBytes: 0,
+    callCount: 0,
+    content: '',
+    partialContent: '',
+    partialCalls: [],
+    error: Object.assign(new Error('down'), { code: 'SERVER_SHUTDOWN', status: 503 }),
+  });
+  assert.equal(interrupt.keepaliveZeroOutput, true);
+  assert.equal(interrupt.detail.retryable, true);
+  assert.equal(interrupt.needsStart, false);
+
+  // 4. Targeted toolRecoveryInstruction(code, reason)
+  const genericHint = toolRecoveryInstruction('INVALID_TOOL_JSON');
+  const newlineHint = toolRecoveryInstruction('INVALID_TOOL_JSON', 'raw_newline_in_string');
+  const multiHint = toolRecoveryInstruction('INVALID_TOOL_JSON', 'multiple_root_values');
+  assert.match(newlineHint, /encode all newlines.*\\n/i);
+  assert.match(multiHint, /open a separate ```tool_call block for each call/i);
+  assert.notEqual(newlineHint, genericHint);
+  assert.equal(toolRecoveryInstruction('INVALID_TOOL_JSON', 'untrusted_reason'), genericHint);
 });

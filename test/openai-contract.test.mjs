@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import OpenAI from 'openai';
 import { NativeDirectProvider, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse } from '../src/native-provider.mjs';
 import { errorPayload } from '../src/gateway/app.mjs';
-import { PROMPT_MAX_BYTES, buildCanonicalPrompt } from '../src/openai-contract.mjs';
+import { PROMPT_MAX_BYTES, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT, buildCanonicalPrompt } from '../src/openai-contract.mjs';
+import { estimateUsage } from '../src/openai-usage.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 
 const tool = { type: 'function', function: { name: 'lookup', description: 'Caller lookup', parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'], additionalProperties: false } } };
@@ -58,6 +59,23 @@ test('Chat rejects unsupported keys, invalid images/roles/types/settings and amb
   invalid(() => normalizeChatRequest({ messages: [user, { role: 'tool', tool_call_id: 'missing', content: 'secret' }], tools: [tool] }), 'INVALID_TOOL_RESULT');
   invalid(() => normalizeChatRequest({ messages: [user, { role: 'assistant', content: null, tool_calls: [call(), call()] }], tools: [tool] }), 'INVALID_TOOL_CALL');
   invalid(() => normalizeChatRequest({ messages: history.map(m => m.role === 'assistant' ? { ...m, tool_calls: [{ ...call(), function: { name: 'lookup', arguments: '{"key":"a","key":"b"}' } }] } : m), tools: [tool] }), 'INVALID_TOOL_JSON');
+});
+
+test('Chat strips Magpie’s unsigned Gemini tool marker while preserving tool result linkage', () => {
+  const google = { thought_signature: 'skip_thought_signature_validator' };
+  const replay = (extra_content, result = history[2]) => normalizeChatRequest({
+    messages: [user, { ...history[1], tool_calls: [{ ...call(), extra_content }] }, result],
+    tools: [tool],
+  });
+  const normalized = replay({ google });
+  assert.deepEqual(normalized, normalizeChatRequest({ messages: history, tools: [tool] }));
+  const prompt = buildCanonicalPrompt(normalized).messages[0].content;
+  assert.match(prompt, /CALLER_OUTPUT/);
+  assert.doesNotMatch(prompt, /skip_thought_signature_validator/);
+  invalid(() => replay({ google }, { ...history[2], tool_call_id: 'missing' }), 'INVALID_TOOL_RESULT');
+  invalid(() => replay({ google: { thought_signature: 'other' } }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.thought_signature');
+  invalid(() => replay({ google: { ...google, unknown: true } }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.unknown');
+  invalid(() => replay({ google, unknown: true }), 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.unknown');
 });
 
 test('Responses uses flat tools, instructions and standard function_call/function_call_output with public call_id', () => {
@@ -147,6 +165,17 @@ test('Chat JSON/SSE model/id/tool indices and finish semantics agree; usage stay
   assert.deepEqual(chunks.flatMap(c => c.choices[0]?.delta?.tool_calls ?? []).map(c => c.index), [0, 1]);
   assert.equal(chunks.at(-2).choices[0].finish_reason, 'tool_calls'); assert.deepEqual(chunks.at(-1).choices, []);
   assert.equal(chunks.at(-1).usage, null); assert.ok(streamed.text().endsWith('data: [DONE]\n\n'));
+  // F8: include_usage=true must emit usage:null on intermediate chunks and non-null usage ONLY on the final choices:[] chunk.
+  const usageSample = { prompt_tokens: 115, completion_tokens: 24, total_tokens: 139 };
+  const streamedWithUsage = response();
+  writeChatResponse(streamedWithUsage, { ...verified, usage: usageSample }, { stream: true, includeUsage: true });
+  const usageChunks = events(streamedWithUsage);
+  assert.ok(usageChunks.length >= 4);
+  for (const chunk of usageChunks.slice(0, -1)) {
+    assert.equal(chunk.usage, null, 'intermediate Chat SSE chunks must carry usage: null');
+  }
+  assert.deepEqual(usageChunks.at(-1).choices, []);
+  assert.deepEqual(usageChunks.at(-1).usage, usageSample);
   const plain = response(); writeChatResponse(plain, { ...verified, calls: [] });
   assert.equal(JSON.parse(plain.text()).choices[0].finish_reason, 'stop');
 });
@@ -523,4 +552,105 @@ test('assistant replay reasoning_content and reasoning metadata are accepted and
   }
   invalid(() => normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'x', reasoning_content: 123 }] }), 'UNSUPPORTED_PARAMETER', 'messages.reasoning_content');
   invalid(() => normalizeChatRequest({ messages: [user, { role: 'assistant', content: 'x', reasoning: { text: 'bad' } }] }), 'UNSUPPORTED_PARAMETER', 'messages.reasoning');
+});
+
+test('Responses replay accepts unified SDK metadata, assistant message.phase, strips bounded reasoning items with canonical prompt usage, and fails closed on compaction/unknown input types', () => {
+  // 1. Assistant message.phase ("commentary", "final_answer", null) and unified replay id/status metadata on all message roles
+  const phased = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    input: [
+      { type: 'message', id: null, role: 'developer', status: 'completed', content: 'Be terse.' },
+      { type: 'message', id: '', role: 'user', status: 'completed', phase: null, content: 'Check file' },
+      { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: 'Checking the file.' }] },
+      { type: 'message', id: 'msg_2', role: 'assistant', status: null, phase: 'final_answer', content: [{ type: 'output_text', text: 'All good.' }] },
+      { type: 'message', id: 'msg_3', role: 'assistant', status: 'completed', phase: null, content: [{ type: 'output_text', text: 'Done.' }] },
+      { role: 'user', content: 'Next' },
+    ],
+  });
+  assert.equal(phased.body.messages.length, 6);
+  assert.equal(phased.body.messages[2].content, 'Checking the file.');
+  assert.equal(phased.body.messages[3].content, 'All good.');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', role: 'user', phase: 'final_answer', content: 'Hi' }] }), 'UNSUPPORTED_PARAMETER', 'input.phase');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', role: 'assistant', phase: 'thinking', content: 'Hi' }] }), 'UNSUPPORTED_PARAMETER', 'input.phase');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'message', id: 'bad\nid', role: 'user', content: 'Hi' }] }), 'INVALID_INPUT_ITEM', 'input.id');
+
+  // 2. Replayed reasoning items (empty placeholder and populated summary/content/encrypted_content) are validated and stripped cleanly;
+  //    canonical prompt char count is byte-for-byte invariant regardless of stripped reasoning blobs.
+  const encryptedBlob = 'gAAAAAB_' + 'A'.repeat(20_000);
+  const bare = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    input: [
+      { role: 'user', content: 'Hi' },
+      { type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: 'Hello' }] },
+      { role: 'user', content: 'Follow up' },
+    ],
+  });
+  const withReasoning = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    include: ['reasoning.encrypted_content'],
+    input: [
+      { role: 'user', content: 'Hi' },
+      { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: null },
+      {
+        type: 'reasoning',
+        id: '',
+        status: 'completed',
+        summary: [{ type: 'summary_text', text: 'PRIVATE_SUMMARY_TRACE' }],
+        content: [{ type: 'reasoning_text', text: 'PRIVATE_REASONING_TRACE' }],
+        encrypted_content: encryptedBlob,
+      },
+      { type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: 'Hello' }] },
+      { role: 'user', content: 'Follow up' },
+    ],
+  });
+  assert.equal(withReasoning.body.messages.length, 3);
+  assert.equal(withReasoning.body[CANONICAL_PROMPT_CHARS], bare.body[CANONICAL_PROMPT_CHARS]);
+  assert.equal(withReasoning.body[CANONICAL_IMAGE_COUNT], 0);
+  assert.deepEqual(
+    estimateUsage({ promptChars: withReasoning.body[CANONICAL_PROMPT_CHARS] }),
+    estimateUsage({ promptChars: bare.body[CANONICAL_PROMPT_CHARS] }),
+  );
+  const promptText = buildCanonicalPrompt(withReasoning.body).messages[0].content;
+  assert.equal(promptText.includes('PRIVATE_SUMMARY_TRACE'), false);
+  assert.equal(promptText.includes('PRIVATE_REASONING_TRACE'), false);
+  assert.equal(promptText.includes('gAAAAAB_'), false);
+
+  // Stripped reasoning encrypted_content uses its own 16 MiB budget separate from 4 MiB plaintext budget
+  const multiTurnEncrypted = Array.from({ length: 5 }, (_, i) => ({
+    type: 'reasoning',
+    id: `rs_${i}`,
+    summary: [],
+    encrypted_content: 'E'.repeat(1024 * 1024),
+  }));
+  const multiTurnNorm = normalizeResponsesRequest({ model: 'gemini-neon', input: [...multiTurnEncrypted, { role: 'user', content: 'short prompt' }] });
+  assert.equal(multiTurnNorm.body.messages.length, 1);
+  assert.ok(multiTurnNorm.body[CANONICAL_PROMPT_CHARS] < 2000);
+  const overStrippedLimit = Array.from({ length: 17 }, (_, i) => ({
+    type: 'reasoning',
+    id: `rs_over_${i}`,
+    summary: [],
+    encrypted_content: 'E'.repeat(1024 * 1024),
+  }));
+  invalid(() => normalizeResponsesRequest({ model: 'gemini-neon', input: [...overStrippedLimit, { role: 'user', content: 'short' }] }), 'REQUEST_TOO_LARGE');
+
+  // 3. Input containing ONLY reasoning items (with or without instructions) fails with INPUT_REQUIRED
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', id: 'rs_only', summary: [], encrypted_content: null }] }), 'INPUT_REQUIRED', 'input');
+  invalid(() => normalizeResponsesRequest({ instructions: 'be brief', input: [{ type: 'reasoning', id: 'rs_only', summary: [], encrypted_content: null }] }), 'INPUT_REQUIRED', 'input');
+
+  // 4. Malformed reasoning items fail closed
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', status: 'in_progress', summary: [] }, user] }), 'INVALID_INPUT_STATUS');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', summary: 'bad' }, user] }), 'INVALID_REASONING_ITEM', 'input.summary');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', summary: [{ type: 'output_text', text: 'x' }] }, user] }), 'UNSUPPORTED_CONTENT_TYPE', 'input.summary');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', content: [{ type: 'summary_text', text: 'x' }] }, user] }), 'UNSUPPORTED_CONTENT_TYPE', 'input.content');
+  invalid(() => normalizeResponsesRequest({ input: [{ type: 'reasoning', extra_key: 1 }, user] }), 'UNSUPPORTED_PARAMETER', 'input.extra_key');
+
+  // 5. Compaction, additional_tools, configuration_update, and unknown item types fail BEFORE message keys() with UNSUPPORTED_INPUT_TYPE
+  for (const unsupportedItem of [
+    { type: 'compaction', id: 'cmp_1', encrypted_content: 'opaque-blob' },
+    { type: 'additional_tools', role: 'developer', tools: [] },
+    { type: 'configuration_update', reasoning: { effort: 'high' } },
+    { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+  ]) {
+    invalid(() => normalizeResponsesRequest({ input: [user, unsupportedItem] }), 'UNSUPPORTED_INPUT_TYPE', 'input.type');
+  }
 });

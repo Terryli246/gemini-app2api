@@ -25,10 +25,21 @@ const cases = [
 let fixture;
 const timer = setTimeout(() => { report.failure = 'PROBE_TIMEOUT'; fs.writeFileSync(output, JSON.stringify(report)); process.exit(2); }, 30000);
 try {
-  fixture = await gatewayFixture({ scratch, guard, maxRequests: cases.length, respond: () => ({ text: 'OFFLINE_BYTE_OK' }) });
+  let lastPromptChars = 0;
+  const promptTokensByName = new Map();
+  fixture = await gatewayFixture({
+    scratch,
+    guard,
+    maxRequests: cases.length,
+    respond: (_req, _attempt, options) => {
+      lastPromptChars = options.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
+      return { text: 'OFFLINE_BYTE_OK' };
+    },
+  });
   for (const c of cases) {
     fixture.store.data.settings.maxPromptBytes = c.limit;
     const before = fixture.attempts;
+    lastPromptChars = 0;
     const headers = { Authorization: 'Bearer ' + fixture.key, 'Content-Type': 'application/json' };
     let response;
     if (c.chunked) {
@@ -55,11 +66,14 @@ try {
       assert.equal(response.body.choices[0].finish_reason, 'stop');
       assert.equal(fixture.attempts, before + 1);
       assert.equal(response.body.usage.estimated, true);
-      assert.equal(response.body.usage.prompt_tokens, Math.ceil(c.raw.length / 3.5), 'byte fix must not change character-based usage estimator');
+      assert.ok(lastPromptChars > 0, 'upstream must receive non-empty canonical prompt');
+      assert.equal(response.body.usage.prompt_tokens, Math.ceil(lastPromptChars / 3.5), 'usage estimator must reflect actual upstream prompt chars');
+      promptTokensByName.set(c.name, response.body.usage.prompt_tokens);
     }
     report.cases.push({ name: c.name, passed: true, bytes: Buffer.byteLength(c.raw), utf16Units: c.raw.length,
       limit: c.limit, status: response.status, upstreamAttempts: fixture.attempts - before });
   }
+  assert.equal(promptTokensByName.get('escaped_json_exact'), promptTokensByName.get('exact_utf8_boundary'), 'JSON escapes must not inflate usage.prompt_tokens');
   assert.equal(guard.blocked, 0);
   report.passed = true; report.upstreamAttempts = fixture.attempts;
 } catch (error) { report.failure = { name: error.name, message: String(error.message).slice(0, 240) }; process.exitCode = 1; }

@@ -3,7 +3,7 @@ import {
   refreshNativeCredential as defaultRefreshNativeCredential,
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
-import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
@@ -27,17 +27,19 @@ export function createOpenClawAuthHandlers({
   startLoopbackLogin = defaultStartLoopbackLogin,
   refreshNativeCredential = defaultRefreshNativeCredential,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
-  fetchGoogleUsageInfo = defaultFetchGoogleUsageInfo,
+  fetchGoogleSubscription,
+  fetchGoogleUsageInfo,
   decodeSubscription = defaultDecodeSubscription,
   identifyGoogleAccount = defaultIdentifyGoogleAccount,
   defaultProfile = DEFAULT_OAUTH_PROFILE,
   env = process.env,
 } = {}) {
+  const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
   const piAuth = createGeminiOAuthAuth({
     startLoopbackLogin,
     refreshNativeCredential,
     acceptGoogleMainTerms,
-    fetchGoogleUsageInfo,
+    fetchGoogleSubscription: subscriptionFetch,
     decodeSubscription,
     defaultProfile,
     env,
@@ -45,7 +47,7 @@ export function createOpenClawAuthHandlers({
 
   async function detectSubscriptionTier(accessToken, { signal } = {}) {
     try {
-      const { payload } = await fetchGoogleUsageInfo(accessToken, { signal, timeoutMs: 8000 });
+      const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
       const sub = decodeSubscription(payload);
       return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
     } catch {
@@ -145,6 +147,7 @@ export function createOpenClawAuthHandlers({
           expires,
           ...(email ? { email } : {}),
           subscriptionTier,
+          ...(subscriptionTier !== 'unknown' ? { subscriptionRpc: 'GetUserStatus' } : {}),
         };
         const defaultModel =
           subscriptionTier === 'free'
@@ -191,18 +194,21 @@ export function createOpenClawAuthHandlers({
       throw new Error('OAuth refresh did not return an access token');
     }
     const detectedTier = await detectSubscriptionTier(refreshed.accessToken);
-    const subscriptionTier =
-      detectedTier !== 'unknown'
-        ? detectedTier
-        : (typeof cred.subscriptionTier === 'string' && cred.subscriptionTier ? cred.subscriptionTier : 'unknown');
+    const verifiedPrior =
+      cred.subscriptionRpc === 'GetUserStatus' && typeof cred.subscriptionTier === 'string' && cred.subscriptionTier
+        ? cred.subscriptionTier
+        : 'unknown';
+    const subscriptionTier = detectedTier !== 'unknown' ? detectedTier : verifiedPrior;
+    const { subscriptionRpc: _oldRpc, ...rest } = cred;
     return {
-      ...cred,
+      ...rest,
       type: 'oauth',
       provider: cred.provider || PROVIDER_ID,
       access: refreshed.accessToken,
       refresh: refreshed.refreshToken || cred.refresh,
       expires: computeExpiresAtMs(refreshed.expiresInSeconds),
       subscriptionTier,
+      ...(subscriptionTier !== 'unknown' ? { subscriptionRpc: 'GetUserStatus' } : {}),
     };
   }
 
