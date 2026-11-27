@@ -21,17 +21,17 @@
 ### 背景與設計取捨
 
 - 在實務 Agent 工具鏈（如 PI-Desktop、Codex CLI、Cursor、Cline）中，若將「上游中斷但已傳送大段可用回覆」一律以錯誤事件或裸斷線收尾，常見客戶端會丟棄已顯示的內容並自動重送整份長歷史，導致重複消耗額度與反覆失敗。
-- 因此，當已向下游交付可用內容（至少 `2,048 bytes` 文字或已通過驗證的工具呼叫）後遇到符合條件的中斷（例如已驗證的輸出閒置）：
+- 因此，當已向下游交付可用內容（至少 `2,048 bytes` 文字或已通過驗證的工具呼叫）後遇到符合條件的中斷（例如可保留已交付輸出的工具協定錯誤）：
   - **Chat SSE** 以 `finish_reason: "stop"`（或 `"tool_calls"`）搭配擴展欄位 `incomplete: true`、`incomplete_details` 及 `[DONE]` 結束本輪交付。
   - **Responses SSE** 先補齊已交付項目的 `done` 事件，再送出帶 `incomplete: true` 與 `incomplete_details`（且 `response.error` 保持 `null`，以符合 OpenAI Responses schema 並避免嚴格 proxy 誤判重連）的 qualified `response.completed`。
 - **結束本輪下游交付，不等於認證上游生成已完整完成。** `incomplete` 屬於閘道相容擴展欄位；忽略擴展欄位的客戶端會按一般完成收尾並保留文字，而支援該欄位的客戶端可同時標示回覆未完整。
 
-如果上游串流重設、意外關閉、到達硬期限或回傳無效輸出，閘道以 Chat 錯誤事件或 `response.failed` 結束已開始的 SSE。保留已交付的項目，捨棄仍在緩衝的片段。
+上游串流重設、意外關閉、到達硬期限、輸出或工具閒置逾時、回傳無效輸出時，閘道以 Chat SSE 錯誤或 `response.failed` 結束已開始的 SSE。閘道保留已交付的項目並捨棄仍在緩衝的片段。若已驗證的短文字仍在緩衝區，輸出閒置逾時會在送出 SSE headers 前回傳 HTTP `504 NATIVE_TURN_TIMEOUT`。
 
 ### 必須維持的不變條件
 
 1. **保留可用內容、停止自動重送：** 讓使用者留在原對話繼續下一輪操作，無須另開新 session。
-2. **禁止退回無限重試陷阱：** 已驗證的輸出閒置維持相容收尾。硬失敗會送出明確的錯誤事件，閘道本身不會重試已交付的回合。
+2. **禁止退回無限重試陷阱：** 硬失敗會送出明確的錯誤事件。只要已交付文字或工具呼叫，閘道便停止重試該回合。
 3. **嚴格區分文字保留與工具執行：** 極短殘片（`< 2,048 bytes` 且無工具呼叫）、零輸出故障與半截工具呼叫各自受嚴格門檻保護，絕不放行未通過名稱與 JSON Schema 驗證的工具呼叫。
 4. **日後任何替代方案的驗收門檻：** 必須以隔離測試與真實客戶端同時證明「已收到回覆保留、本輪結束不重送、原對話可繼續、未確認工具不誤執行」。
 
@@ -96,6 +96,7 @@ Ordinary public requests defer downstream HTTP headers until text, a validated t
 |---|---|---|---|---|
 | Chat | no | no | none | Allowlisted exhausted generation: HTTP `422` `GENERATION_FAILED`; otherwise applicable error status |
 | Chat | no | — | partial | **HTTP 200** + `finish_reason: null`, `status: "incomplete"`, `incomplete_details`, `error` |
+| Both | yes | no | verified short text held on post-output idle | HTTP `504 NATIVE_TURN_TIMEOUT` JSON |
 | Chat | yes | no | none | Same HTTP `422` JSON terminal failure before SSE starts; no fabricated assistant message |
 | Chat | yes | yes | below `2,048`-byte prefix gate and no calls | Stream ends after an `{ error, incomplete: true }` frame; no normal finish chunk |
 | Chat | yes | yes | at/above `2,048`-byte gate, or any validated calls | Delta-less chunk with `finish_reason: "stop"` (or `"tool_calls"`), `incomplete: true`, `incomplete_details`, then `[DONE]` |
@@ -103,6 +104,7 @@ Ordinary public requests defer downstream HTTP headers until text, a validated t
 | Responses | no | — | partial | **HTTP 200** + response `status: "incomplete"`, `incomplete_details`, `error` |
 | Responses | yes | yes | usable text or validated calls | Delivered item `done` events, then `response.completed` qualified with `incomplete: true` on both event and response plus `incomplete_details` (`response.error: null` so strict Responses proxies do not misclassify delivered output as a transport failure) |
 | Responses | yes | yes | below usable gate, no calls | `response.incomplete` event with original failure details |
+| Both | yes | yes | hard interruption, including post-output or post-tool idle timeout | Chat SSE `error` or Responses `response.failed` with the original failure details |
 | any | any | yes | any | Socket write impossible: stream closes without a terminal event (caller must treat missing terminal signal as `unknown` / interrupted, never verified completion) |
 
 Two key invariants:

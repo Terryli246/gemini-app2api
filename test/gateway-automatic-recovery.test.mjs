@@ -1383,10 +1383,11 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
     body: { model: 'gemini-argon', messages: [{ role: 'user', content: 'Answer cleanly' }], stream: true },
     headers,
   });
-  assert.equal(noopRes.status, 200);
+  assert.equal(noopRes.status, 504);
   const noopWire = await noopRes.text();
-  assert.match(noopWire, /Finished answer ready to deliver/);
-  assert.match(noopWire, /data: \[DONE\]/);
+  assert.equal(JSON.parse(noopWire).error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.doesNotMatch(noopWire, /Finished answer ready to deliver|data: \[DONE\]/);
+  assert.equal(fNoop.app.overview().requests[0].nativeEvidence.timeoutSource, 'post_output_idle');
   assert.equal(noopCancelled, true);
   assert.ok(Date.now() - tNoop < 600, `no-op frames must not extend 90ms postOutputIdleMs (took ${Date.now() - tNoop}ms)`);
 

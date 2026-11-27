@@ -12,7 +12,7 @@ const HARD_STREAM_FAILURES = new Set([
 ]);
 
 export function isHardStreamInterruption(error) {
-  return HARD_STREAM_FAILURES.has(error?.code) && !error.postToolIdleStall && !error.postOutputIdleStall;
+  return HARD_STREAM_FAILURES.has(error?.code);
 }
 export function inspectNativeOutput(fields) {
   const singular = (list, number, wire = 2) => {

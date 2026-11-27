@@ -100,8 +100,7 @@ assert.equal(final.type, 'response.failed'); assert.equal(final.response.incompl
 assert.equal(final.response.output[0].namespace, 'synthetic'); assert.equal(final.response.output[0].name, 'echo');
 assert.equal(toolSink.events().filter(e => e.type === 'response.output_item.done').length, 0);
 cases++;
-// Issue #6 regression: short verified postOutputIdleStall (<2048B) emits qualified response.completed with
-// response.error: null while ordinary short NATIVE_TURN_TIMEOUT (without postOutputIdleStall) emits response.failed.
+// After SSE starts, both the watchdog and hard deadline fail without releasing the held prefix.
 for (const postOutputIdleStall of [true, false]) {
   const shortSink = new Sink();
   const shortDelivery = createResponseDelivery(shortSink, { route: 'responses', stream: true, model: result.model, promptChars: 35 });
@@ -116,21 +115,12 @@ for (const postOutputIdleStall of [true, false]) {
   assert.equal(terminal.response.incomplete, true);
   assert.equal(terminal.response.incomplete_details.reason, 'upstream_interrupted');
   assert.equal(terminal.response.incomplete_details.code, 'NATIVE_TURN_TIMEOUT');
-  if (postOutputIdleStall) {
-    assert.equal(terminal.type, 'response.completed');
-    assert.equal(terminal.incomplete, true);
-    assert.equal(terminal.response.status, 'completed');
-    assert.equal(terminal.response.error, null);
-    assert.equal(evs.filter(e => e.type === 'response.output_text.done').length, 1);
-    assert.equal(evs.filter(e => e.type === 'response.output_item.done').length, 1);
-    const doneIdx = evs.findIndex(e => e.type === 'response.output_item.done');
-    assert.ok(doneIdx > 0 && doneIdx < evs.length - 1, 'output_item.done must precede response.completed');
-  } else {
-    assert.equal(terminal.type, 'response.failed');
-    assert.equal(terminal.response.status, 'failed');
-    assert.equal(terminal.response.error.code, 'NATIVE_TURN_TIMEOUT');
-    assert.equal(evs.filter(e => e.type === 'response.output_item.done').length, 0);
-  }
+  assert.equal(terminal.type, 'response.failed');
+  assert.equal(terminal.response.status, 'failed');
+  assert.equal(terminal.response.error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.equal(terminal.response.error.status, 504);
+  assert.doesNotMatch(shortSink.text(), /Verified 78-byte answer/);
+  assert.ok(!evs.some(event => event.type.endsWith('.done')));
   cases++;
 }
 // Delivered valid tool call followed by rejected second call (INVALID_TOOL_JSON): completes with error: null and 1 call only.

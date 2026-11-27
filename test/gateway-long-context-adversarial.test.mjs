@@ -93,7 +93,7 @@ function buildSyntheticLongMessages(targetChars = 600_000) {
 }
 
 function makeNativeFrame(text, { id = 'resp-adv-1', complete = true, mode = 3, thinking = 2, thoughtText = null, thoughtHeaders = [] } = {}) {
-  const modelParts = [m(1, Buffer.from(id))];
+  const modelParts = id === null ? [] : [m(1, Buffer.from(id))];
   if (text !== null && text !== undefined) modelParts.push(m(2, m(1, Buffer.from(text))));
   if (thoughtText !== null && thoughtText !== undefined && thoughtText.length > 0) modelParts.push(m(12, m(1, Buffer.from(thoughtText))));
   for (const hdr of thoughtHeaders) modelParts.push(m(16, Buffer.from(hdr)));
@@ -619,7 +619,7 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
       events: (async function* () {
         yield { type: 'headers', status: 200 };
         if (idx === 0) {
-          yield { type: 'frame', bytes: makeNativeFrame(goodCall, { complete: false }) };
+          yield { type: 'frame', bytes: makeNativeFrame(goodCall, { id: null, complete: false }) };
         } else {
           yield { type: 'frame', bytes: makeNativeFrame('Short stalled summary reply.', { complete: false }) };
         }
@@ -635,7 +635,7 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
     content: [{ type: 'text', text: 'Inspect screenshot and read file' }, { type: 'image_url', image_url: { url: PNG_1X1 } }],
   };
 
-  // Turn 1: post_tool idle stall delivers valid tool call cleanly on account A.
+  // Turn 1: an append-only call reaches the client before the watchdog fails the stream.
   const r1 = await f.api('/v1/chat/completions', {
     method: 'POST',
     headers: sessionHeaders,
@@ -644,7 +644,8 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
   assert.equal(r1.status, 200);
   const w1 = await r1.text();
   assert.match(w1, /src\/app\.mjs/);
-  assert.match(w1, /"finish_reason":"tool_calls"/);
+  assert.match(w1, /data: {"error":{"code":"NATIVE_TURN_TIMEOUT"/);
+  assert.doesNotMatch(w1, /\[DONE\]/);
   assert.equal(r1.headers.get('x-gemini-failover-reason'), null);
   assert.equal(r1.headers.get('x-gemini-recovery-errors'), null);
   const acc1 = f.app.overview().requests[0].accountId;
@@ -662,11 +663,9 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
       stream: true,
     },
   });
-  assert.equal(r2.status, 200);
-  const w2 = await r2.text();
-  assert.match(w2, /Short stalled summary reply\./);
-  assert.match(w2, /"finish_reason":"stop"/);
-  assert.equal(r2.headers.get('x-gemini-failover-reason'), null, 'benign post_tool stall must not poison sticky session affinity');
+  assert.equal(r2.status, 504);
+  assert.equal((await r2.json()).error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.equal(r2.headers.get('x-gemini-failover-reason'), null, 'verified idle timeout must not poison sticky session affinity');
   assert.equal(r2.headers.get('x-gemini-recovery-errors'), null, '1-attempt turn must not emit X-Gemini-Recovery-Errors');
   const acc2 = f.app.overview().requests[0].accountId;
   assert.equal(acc2, acc1, 'sticky session must remain pinned on the exact same account');
@@ -675,7 +674,7 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
   assert.equal(f.app.pool.stats(acc1).failures, 0);
 });
 
-test('Issue #6: Responses SSE short verified postOutputIdleStall completes with response.error: null and next turn in same conversation succeeds', async t => {
+test('Responses returns 504 for a held short idle reply and accepts the next turn in the same conversation', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
   f.app.provider.postOutputIdleMs = 50;
@@ -696,25 +695,14 @@ test('Issue #6: Responses SSE short verified postOutputIdleStall completes with 
     };
   };
 
-  const sid = { 'X-Session-ID': 'issue6_responses_proxy_compat' };
+  const sid = { 'X-Session-ID': 'responses_idle_timeout' };
   const r1 = await f.api('/v1/responses', {
     method: 'POST',
     headers: sid,
     body: { model: 'gemini-argon', input: 'hi', stream: true },
   });
-  assert.equal(r1.status, 200);
-  const w1 = await r1.text();
-  const evs1 = w1.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
-  const completed1 = evs1.find(e => e.type === 'response.completed');
-  assert.ok(completed1, 'must emit response.completed');
-  assert.equal(completed1.incomplete, true);
-  assert.equal(completed1.response.status, 'completed');
-  assert.equal(completed1.response.error, null, 'qualified response.completed must keep response.error null for strict Responses proxies');
-  assert.equal(completed1.response.incomplete, true);
-  assert.deepEqual(completed1.response.incomplete_details, { reason: 'upstream_interrupted', code: 'NATIVE_TURN_TIMEOUT' });
-  assert.equal(evs1.filter(e => e.type === 'response.output_text.done').length, 1);
-  assert.equal(evs1.filter(e => e.type === 'response.output_item.done').length, 1);
-  assert.equal(evs1.some(e => e.type === 'response.failed' || e.type === 'response.incomplete'), false);
+  assert.equal(r1.status, 504);
+  assert.equal((await r1.json()).error.code, 'NATIVE_TURN_TIMEOUT');
   const acc1 = f.app.overview().requests[0].accountId;
 
   // Next turn in the same conversation succeeds cleanly on the same sticky account.
@@ -792,8 +780,7 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
     }
   }
 
-  // 2. True stall with tool_choice=auto (never emits a tool_call) still finishes promptly around postOutputToolIdleMs
-  //    with response.completed + error: null (Issue #6 preserved, never waits for 600s timeoutMs).
+  // 2. A true stall with tool_choice=auto and held text returns 504 around postOutputToolIdleMs.
   let stalledAttempts = 0;
   f.app.provider.openTurn = () => {
     stalledAttempts++;
@@ -812,13 +799,9 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
     body: { model: 'gemini-neon', input: 'Summarize', tools: responsesTools, tool_choice: 'auto', stream: true },
   });
   const elapsedToolStall = Date.now() - tToolStall;
-  assert.equal(rToolStall.status, 200);
-  const wToolStall = await rToolStall.text();
-  const evsToolStall = wToolStall.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
-  const compToolStall = evsToolStall.find(e => e.type === 'response.completed');
-  assert.ok(compToolStall);
-  assert.equal(compToolStall.response.error, null);
-  assert.equal(stalledAttempts, 1, 'clean post_output stall must stay 1-attempt (Issue #6)');
+  assert.equal(rToolStall.status, 504);
+  assert.equal((await rToolStall.json()).error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.equal(stalledAttempts, 1, 'verified post-output stall must use one attempt');
   assert.ok(elapsedToolStall >= 380 && elapsedToolStall < 1800, `tool_choice=auto stall should finish near 450ms, took ${elapsedToolStall}ms`);
 
   // 3. Plain text turn (tool_choice=none) still uses shorter postOutputIdleMs (60ms), not postOutputToolIdleMs (450ms).
@@ -828,8 +811,8 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
     body: { model: 'gemini-neon', input: 'Summarize', tools: responsesTools, tool_choice: 'none', stream: true },
   });
   const elapsedPlainStall = Date.now() - tPlainStall;
-  assert.equal(rPlainStall.status, 200);
-  await rPlainStall.text();
+  assert.equal(rPlainStall.status, 504);
+  assert.equal((await rPlainStall.json()).error.code, 'NATIVE_TURN_TIMEOUT');
   assert.ok(elapsedPlainStall < 350, `tool_choice=none must keep shorter postOutputIdleMs (60ms), took ${elapsedPlainStall}ms`);
 });
 
@@ -890,9 +873,9 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
     method: 'POST',
     body: { model: 'gemini-neon', input: 'Check', tools: responsesTools, tool_choice: 'auto', stream: true },
   });
-  await rOsc.text();
   const elapsedOsc = Date.now() - tOsc;
-  assert.equal(rOsc.status, 200);
+  assert.equal(rOsc.status, 504);
+  assert.equal((await rOsc.json()).error.code, 'NATIVE_TURN_TIMEOUT');
   assert.ok(elapsedOsc < 320, `oscillating/duplicate thoughts must not extend timer forever, took ${elapsedOsc}ms`);
 
   // 3. Unbounded strictly-growing thoughts with zero visible text progress MUST hit maxPostOutputThoughtHoldMs cap.
@@ -912,9 +895,9 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
     method: 'POST',
     body: { model: 'gemini-neon', input: 'Think', tools: responsesTools, tool_choice: 'auto', stream: true },
   });
-  await rCap.text();
   const elapsedCap = Date.now() - tCap;
-  assert.equal(rCap.status, 200);
+  assert.equal(rCap.status, 504);
+  assert.equal((await rCap.json()).error.code, 'NATIVE_TURN_TIMEOUT');
   assert.ok(elapsedCap >= 300 && elapsedCap < 900, `unbounded thoughts must stop at maxPostOutputThoughtHoldMs (~360ms), took ${elapsedCap}ms`);
 
   // 4. Growing thoughts AFTER modelComplete=true MUST NOT extend postCompleteGraceMs (40ms).
@@ -966,12 +949,12 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   });
   const wNoLf = await rNoLf.text();
   const elapsedNoLf = Date.now() - tNoLf;
-  assert.equal(rNoLf.status, 200);
-  assert.match(wNoLf, /src\/no-lf\.mjs/);
-  assert.match(wNoLf, /"finish_reason":"tool_calls"/);
+  assert.equal(rNoLf.status, 504);
+  assert.equal(JSON.parse(wNoLf).error.code, 'NATIVE_TURN_TIMEOUT');
+  assert.doesNotMatch(wNoLf, /src\/no-lf\.mjs/);
   assert.ok(elapsedNoLf < 350, `closing fence without trailing LF should use postToolIdleMs (50ms), took ${elapsedNoLf}ms`);
 
-  // 2. Non-incremental response_format (json_object) stall flushes validated JSON on BOTH stream:true and stream:false.
+  // 2. A structured text stall fails before SSE starts. Buffered JSON keeps its partial-output contract.
   f.app.provider.openTurn = (_token, opts) => ({
     events: (async function* () {
       if (opts?.emitHeaders) yield { type: 'headers', status: 200 };
@@ -989,11 +972,8 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
       stream: true,
     },
   });
-  assert.equal(rJsonSse.status, 200);
-  const wJsonSse = await rJsonSse.text();
-  assert.match(wJsonSse, /\\"ok\\":true/);
-  assert.match(wJsonSse, /"finish_reason":"stop"/);
-  assert.match(wJsonSse, /"incomplete":true/);
+  assert.equal(rJsonSse.status, 504);
+  assert.equal((await rJsonSse.json()).error.code, 'NATIVE_TURN_TIMEOUT');
 
   const rJsonBuf = await f.api('/v1/chat/completions', {
     method: 'POST',
@@ -1010,8 +990,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   assert.equal(jBuf.status, 'incomplete');
   assert.deepEqual(jBuf.incomplete_details, { reason: 'upstream_interrupted', code: 'NATIVE_TURN_TIMEOUT' });
 
-  // 3. Non-incremental response_format + tools stalling with call-then-text preserves exact item order on Responses SSE
-  //    and resolves on postToolIdleMs (~50ms), NOT postOutputToolIdleMs (500ms).
+  // 3. The structured same-ID call and its trailing text stay buffered on postToolIdleMs (~50ms).
   const responsesTools = PI_SHAPED_TOOLS.map(t => ({ type: 'function', ...t.function }));
   const callThenText = `${toolFence('read', { path: 'src/order.mjs' })}Trailing explanation after call.`;
   f.app.provider.openTurn = (_token, opts) => ({
@@ -1035,12 +1014,12 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   });
   const wOrder = await rOrder.text();
   const elapsedOrder = Date.now() - tOrder;
-  assert.equal(rOrder.status, 200);
+  assert.equal(rOrder.status, 400);
+  assert.doesNotMatch(wOrder, /src\/order\.mjs|Trailing explanation/);
+  const { error: orderError } = JSON.parse(wOrder);
+  assert.equal(orderError.code, 'GENERATION_FAILED');
+  assert.equal(orderError.upstream_status, 504);
   assert.ok(elapsedOrder < 350, `non-incremental postToolIdleStall should resolve near 50ms, took ${elapsedOrder}ms`);
-  const evsOrder = wOrder.split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
-  const compOrder = evsOrder.find(e => e.type === 'response.completed');
-  assert.ok(compOrder);
-  assert.deepEqual(compOrder.response.output.map(o => o.type), ['function_call', 'message'], 'non-incremental stall must preserve exact call -> text item order');
 
   // 4. Non-incremental stall sink failure MUST propagate the sink error instead of marking benign stall or partialResult.
   f.app.provider.openTurn = () => ({

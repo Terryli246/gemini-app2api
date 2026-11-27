@@ -230,6 +230,133 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: reset and
   }
 });
 
+for (const route of ['chat/completions', 'responses']) {
+  const isResponses = route === 'responses';
+  const apiBody = isResponses ? { model: request.model, input: 'Continue.', tools: responseTools } : request;
+
+  test(`${route}: post-output idle fails before and after SSE output is committed`, async t => {
+    const f = await fixture({ accountCount: 2, allowFailover: true, allowAutomaticRecovery: true });
+    t.after(f.close);
+    f.app.provider.postOutputIdleMs = 50;
+    const shortReply = 'Synthetic short answer.';
+    const longReply = 'Synthetic committed answer. '.repeat(100);
+    for (const text of [shortReply, longReply]) {
+      let attempts = 0;
+      f.app.provider.openTurn = () => {
+        attempts++;
+        return stalledTurn(snapshot(text));
+      };
+      const prompt = text === shortReply ? 'Give a short answer.' : 'Give a long answer.';
+      const body = isResponses ? { model: request.model, input: prompt, stream: true } : {
+        model: request.model, messages: [{ role: 'user', content: prompt }], stream: true,
+      };
+      const response = await f.api('/v1/' + route, { method: 'POST', body });
+      const wire = await response.text();
+      if (text === shortReply) {
+        assert.equal(response.status, 504);
+        assert.equal(JSON.parse(wire).error.code, 'NATIVE_TURN_TIMEOUT');
+        assert.ok(!wire.includes(shortReply));
+      } else {
+        assert.equal(response.status, 200);
+        const events = sseEvents(wire);
+        const deliveredText = isResponses
+          ? events.filter(e => e.type === 'response.output_text.delta').map(e => e.delta)
+          : events.flatMap(e => e.choices ?? []).map(c => c.delta?.content ?? '');
+        assert.equal(deliveredText.join(''), longReply);
+        assertIdleFailure(events, wire, isResponses);
+      }
+      assert.equal(attempts, 1);
+      assert.equal(f.app.overview().requests[0].nativeEvidence.timeoutSource, 'post_output_idle');
+    }
+  });
+
+  test(`${route}: post-tool idle discards a same-ID draft without model completion`, async t => {
+    const f = await fixture({ accountCount: 1, allowFailover: false });
+    t.after(f.close);
+    f.app.provider.postToolIdleMs = 50;
+    for (const stream of [true, false]) {
+      f.app.provider.openTurn = () => stalledTurn(snapshot(call('unpublished draft') + '\n'));
+      const response = await f.api('/v1/' + route, { method: 'POST', body: { ...apiBody, stream } });
+      assert.equal(response.status, isResponses ? 400 : 422);
+      const wire = await response.text();
+      assert.doesNotMatch(wire, /unpublished draft|fixture_lookup/);
+      const { error } = JSON.parse(wire);
+      assert.equal(error.code, 'GENERATION_FAILED');
+      assert.equal(error.upstream_code, 'NATIVE_TURN_TIMEOUT');
+      assert.equal(error.upstream_status, 504);
+      assert.equal(f.app.overview().requests[0].nativeEvidence.timeoutSource, 'post_tool_idle');
+    }
+  });
+
+  test(`${route}: post-tool idle keeps one already delivered append-only call and prevents replay`, async t => {
+    const f = await fixture({ accountCount: 2, allowFailover: true, allowAutomaticRecovery: true });
+    t.after(f.close);
+    f.app.provider.postToolIdleMs = 50;
+    let attempts = 0;
+    f.app.provider.openTurn = () => {
+      attempts++;
+      return stalledTurn(snapshot(call('already delivered') + '\n', { id: null }));
+    };
+    const response = await f.api('/v1/' + route, { method: 'POST', body: { ...apiBody, stream: true } });
+    assert.equal(response.status, 200);
+    const wire = await response.text();
+    const events = sseEvents(wire);
+    assertIdleFailure(events, wire, isResponses);
+    if (isResponses) {
+      const added = events.filter(e => e.type === 'response.output_item.added' && e.item.type === 'function_call');
+      assert.equal(added.length, 1);
+      const args = events.filter(e => e.type === 'response.function_call_arguments.delta');
+      assert.equal(args.length, 1);
+      assert.equal(args[0].item_id, added[0].item.id);
+      assert.equal(args[0].delta, '{"key":"already delivered"}');
+      const calls = events.at(-1).response.output.filter(item => item.type === 'function_call');
+      assert.equal(calls.length, 1);
+      assert.ok(added[0].item.call_id);
+      assert.equal(calls[0].call_id, added[0].item.call_id);
+    } else {
+      const calls = events.flatMap(e => e.choices ?? []).flatMap(c => c.delta?.tool_calls ?? []);
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].id);
+      assert.equal(calls[0].function.arguments, '{"key":"already delivered"}');
+    }
+    assert.equal(attempts, 1);
+    assert.equal(f.app.pool.failovers.length, 0);
+    assert.equal(f.app.overview().requests[0].nativeEvidence.timeoutSource, 'post_tool_idle');
+  });
+}
+
+function stalledTurn(frame) {
+  return {
+    events: (async function* () {
+      yield { type: 'headers', status: 200 };
+      yield frame;
+      await new Promise(() => {});
+    })(),
+    cancel() {},
+  };
+}
+
+function sseEvents(wire) {
+  return wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+}
+
+function assertIdleFailure(events, wire, isResponses) {
+  const terminal = events.at(-1);
+  if (isResponses) {
+    assert.equal(terminal.type, 'response.failed');
+    assert.equal(terminal.response.error.code, 'NATIVE_TURN_TIMEOUT');
+    assert.equal(terminal.response.error.status, 504);
+    assert.equal(events.filter(e => e.type === 'response.failed').length, 1);
+    assert.ok(!events.some(e => e.type === 'response.completed' || e.type.endsWith('.done')));
+  } else {
+    assert.equal(terminal.error.code, 'NATIVE_TURN_TIMEOUT');
+    assert.equal(terminal.error.status, 504);
+    assert.equal(events.filter(e => e.error).length, 1);
+    assert.ok(!events.some(e => e.choices?.some(choice => choice.finish_reason)));
+    assert.doesNotMatch(wire, /data: \[DONE\]/);
+  }
+}
+
 test('revision diagnostics expose only bounded counts and identity-checked state', async () => {
   await assert.rejects(provider([snapshot('draft'), snapshot('final')]).runTurn('synthetic', request), e => {
     assert.equal(e.nativeEvidence.nativeResponseRevisions, 1); assert.equal(e.nativeEvidence.nativeResponseIdentityVerified, true);

@@ -456,7 +456,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.equal(text1.includes('"incomplete":true'), false, "completed model frame must not be marked incomplete");
   assert.match(text1, /data: \[DONE\]/);
 
-  // 2. A verified idle stall after a delivered tool call retains qualified completion.
+  // 2. A verified idle stall after a delivered tool call ends with a stream error.
   let cancelled2 = false;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Looking up.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"idle-tool"}}\n```\n';
@@ -478,10 +478,10 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t2 < 3000, "post-tool idle watchdog must finish promptly");
   assert.equal(cancelled2, true);
   assert.match(text2, /idle-tool/);
-  assert.match(text2, /"finish_reason":"tool_calls".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
-  assert.match(text2, /data: \[DONE\]/);
+  assert.match(text2, /data: {"error":{"code":"NATIVE_TURN_TIMEOUT".*"status":504}}\n\n$/);
+  assert.doesNotMatch(text2, /"finish_reason":"tool_calls"|data: \[DONE\]/);
 
-  // 3. The post-output watchdog retains qualified completion after verified text.
+  // 3. The post-output watchdog fails the stream after delivering verified text.
   let cancelled3 = false;
   const bigReply = "Reply body ".repeat(260);
   f.app.provider.openTurn = () => ({
@@ -502,11 +502,11 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.ok(Date.now() - t3 < 3000, "post-output idle watchdog must finish promptly");
   assert.equal(cancelled3, true);
   assert.match(text3, /Reply body/);
-  assert.match(text3, /"finish_reason":"stop".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
-  assert.match(text3, /data: \[DONE\]/);
+  assert.match(text3, /data: {"error":{"code":"NATIVE_TURN_TIMEOUT".*"status":504}}\n\n$/);
+  assert.doesNotMatch(text3, /"finish_reason":"stop"|data: \[DONE\]/);
   assert.equal(f.app.overview().requests[0].status, 504);
 
-  // 4. A verified short reply can finish as qualified output without a retry.
+  // 4. A verified short reply is still held when the watchdog fails the request.
   let shortAttempts = 0;
   let shortCancelled = false;
   f.app.provider.openTurn = () => {
@@ -525,15 +525,14 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
     method: "POST",
     body: { model: "gemini-neon", stream: true, messages: [{ role: "user", content: "short stalled reply" }] },
   });
-  assert.equal(resShort.status, 200);
-  assert.match(resShort.headers.get('content-type'), /text\/event-stream/);
+  assert.equal(resShort.status, 504);
+  assert.match(resShort.headers.get("content-type"), /application\/json/);
   const shortWire = await resShort.text();
   assert.ok(Date.now() - tShort < 3000, "short stalled reply must finish promptly");
   assert.equal(shortAttempts, 1, "clean post-output stall must not waste a shortOutputRetry");
   assert.equal(shortCancelled, true);
-  assert.match(shortWire, /Short verified reply/);
-  assert.match(shortWire, /"finish_reason":"stop".*"incomplete":true.*"code":"NATIVE_TURN_TIMEOUT"/);
-  assert.match(shortWire, /data: \[DONE\]/);
+  assert.equal(JSON.parse(shortWire).error.code, "NATIVE_TURN_TIMEOUT");
+  assert.doesNotMatch(shortWire, /Short verified reply|data: \[DONE\]/);
 
   // 5. Slow mid-tool-call pause (> postOutputIdleMs) while tool_call fence is still unclosed MUST NOT
   //    be killed prematurely with 504 -> 422; once the closing fence arrives, it completes cleanly.

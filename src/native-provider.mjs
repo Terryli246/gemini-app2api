@@ -1033,8 +1033,10 @@ export class NativeDirectProvider {
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
-      // A hard interruption or held-output retry may never dispatch an unpublished call.
-      const canFlush = (context.outputMode !== 'stream' || !isHardStreamInterruption(error)) && !isHeldOutputTimeout(timeoutSource);
+      // Hard stream failures and idle revisable tool drafts must stay behind the delivery boundary.
+      const unpublishedToolDraft = deferCalls() && !modelComplete && error?.postToolIdleStall === true;
+      const canFlush = !unpublishedToolDraft && !isHeldOutputTimeout(timeoutSource) &&
+        (context.outputMode !== 'stream' || !isHardStreamInterruption(error));
       const releaseHeld = canFlush && snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
       if (canFlush && incremental && !liveToolError && modeVerified && !sinkFailed) {
         try { await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld }); }
@@ -1055,7 +1057,7 @@ export class NativeDirectProvider {
       if (incremental && error?.postToolIdleStall && publishedCalls === 0) delete error.postToolIdleStall;
       if (incremental && error?.postOutputIdleStall && !publishedContent.trim().length) delete error.postOutputIdleStall;
       let nonIncrementalDelivered = null;
-      if (!incremental && !liveToolError && modeVerified && !sinkFailed &&
+      if (canFlush && !incremental && !liveToolError && modeVerified && !sinkFailed &&
           (error?.postOutputIdleStall || error?.postToolIdleStall) &&
           validatedIdleOutput && (validatedIdleOutput.content.length || validatedIdleOutput.calls.length)) {
         try {

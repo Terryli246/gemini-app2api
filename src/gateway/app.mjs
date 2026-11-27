@@ -646,7 +646,9 @@ export function createGateway({
       totalErrors++;
       // Internal attempts have finished. Do not turn an empty failed operation into
       // a retryable 5xx, empty success, fabricated token limit, or model-written reply.
+      // A verified post-output idle stall is a timeout even if structured text is still buffered in the provider.
       if (!playground && !accountTestId && !canonical.native_search && providerAttempts > 0 &&
+          !(outputStreaming && error.postOutputIdleStall === true) &&
           NO_OUTPUT_FAILURES.has(error.code) && !delivery.hasContent &&
           !error.partialResult?.content?.length && !error.partialResult?.calls?.length &&
           !res.destroyed && !res.writableEnded &&
