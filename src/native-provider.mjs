@@ -1033,11 +1033,12 @@ export class NativeDirectProvider {
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
-      // Hard stream failures and idle revisable tool drafts must stay behind the delivery boundary.
-      const unpublishedToolDraft = deferCalls() && !modelComplete && error?.postToolIdleStall === true;
-      const canFlush = !unpublishedToolDraft && !isHeldOutputTimeout(timeoutSource) &&
+      const revisableToolDraft = deferCalls() && !modelComplete;
+      const canFlush = !(revisableToolDraft && error?.postToolIdleStall === true) && !isHeldOutputTimeout(timeoutSource) &&
         (context.outputMode !== 'stream' || !isHardStreamInterruption(error));
-      const releaseHeld = canFlush && snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
+      // A buffered timeout may flush independent text while same-ID calls still await completion.
+      const releaseHeld = canFlush && snapshotAccepted && !revisableToolDraft &&
+        (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
       if (canFlush && incremental && !liveToolError && modeVerified && !sinkFailed) {
         try { await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld }); }
         catch (flushError) {

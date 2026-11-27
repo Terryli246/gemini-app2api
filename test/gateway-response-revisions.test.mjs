@@ -288,6 +288,60 @@ for (const route of ['chat/completions', 'responses']) {
     }
   });
 
+  test(`${route}: buffered hard deadline keeps text and verified calls but discards revisable drafts`, async t => {
+    const f = await fixture({ accountCount: 1, allowFailover: false });
+    t.after(f.close);
+    f.store.data.settings.timeoutMs = 400;
+    f.app.provider.postToolIdleMs = 2000;
+    f.app.provider.postCompleteGraceMs = 2000;
+    const prose = 'Synthetic independently deliverable text.\n';
+    const draft = call('unpublished draft') + '\n';
+    const scenarios = [
+      { frames: [snapshot(draft)] },
+      { frames: [snapshot(prose + draft)], text: prose },
+      { frames: [snapshot(call('append-only') + '\n', { id: null })], key: 'append-only' },
+      { frames: [snapshot(draft), snapshot(call('verified replacement') + '\n', { complete: true })], key: 'verified replacement' },
+    ];
+    for (const { frames, text, key } of scenarios) {
+      f.app.provider.openTurn = () => stalledTurn(...frames);
+      const response = await f.api('/v1/' + route, { method: 'POST', body: { ...apiBody, stream: false } });
+      const wire = await response.text();
+      const result = JSON.parse(wire);
+      assert.equal(f.app.overview().requests[0].nativeEvidence.timeoutSource, 'turn_deadline');
+      assert.equal(response.headers.get('x-gemini-provider-attempts'), '1');
+      assert.doesNotMatch(wire, /unpublished draft|synthetic-private-response-id/);
+      if (!text && !key) {
+        assert.equal(response.status, isResponses ? 400 : 422);
+        assert.equal(response.headers.get('x-should-retry'), 'false');
+        assert.equal(result.error.code, 'GENERATION_FAILED');
+        assert.equal(result.error.upstream_code, 'NATIVE_TURN_TIMEOUT');
+        assert.equal(result.error.upstream_status, 504);
+        assert.equal(result[isResponses ? 'output' : 'choices'], undefined);
+        continue;
+      }
+      assert.equal(response.status, 200);
+      assert.equal(result.status, 'incomplete');
+      assert.equal(result.error.code, 'NATIVE_TURN_TIMEOUT');
+      const calls = isResponses ? result.output.filter(item => item.type === 'function_call') : result.choices[0].message.tool_calls;
+      if (text) {
+        if (isResponses) {
+          assert.deepEqual(result.output.map(item => item.type), ['message']);
+          assert.equal(result.output[0].content[0].text, text);
+        } else {
+          assert.equal(calls, undefined);
+          assert.equal(result.choices[0].message.content, text);
+          assert.equal(result.choices[0].finish_reason, null);
+        }
+      } else {
+        assert.equal(calls.length, 1);
+        const tool = calls[0];
+        assert.ok(isResponses ? tool.call_id : tool.id);
+        assert.equal(isResponses ? tool.name : tool.function.name, 'fixture_lookup');
+        assert.equal(isResponses ? tool.arguments : tool.function.arguments, JSON.stringify({ key }));
+      }
+    }
+  });
+
   test(`${route}: post-tool idle keeps one already delivered append-only call and prevents replay`, async t => {
     const f = await fixture({ accountCount: 2, allowFailover: true, allowAutomaticRecovery: true });
     t.after(f.close);
@@ -325,11 +379,11 @@ for (const route of ['chat/completions', 'responses']) {
   });
 }
 
-function stalledTurn(frame) {
+function stalledTurn(...frames) {
   return {
     events: (async function* () {
       yield { type: 'headers', status: 200 };
-      yield frame;
+      yield* frames;
       await new Promise(() => {});
     })(),
     cancel() {},
