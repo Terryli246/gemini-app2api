@@ -89,7 +89,8 @@
 - **管理台登入頻率限制：** 密碼登入按來源位址設 `60` 秒視窗最多 `8` 次嘗試，超限回 `429 LOGIN_RATE_LIMITED`；管理台 session 有效期 `8` 小時、上限 `256` 筆。
 - **檔案系統權限檢查：** 在 Linux / macOS 上，`GATEWAY_DATA_DIR` 必須為當前使用者擁有之 `0700` 目錄，狀態檔與 `.env` 必須為 `0600` 一般檔案（拒絕 symlink 與多硬連結），否則啟動時明確拒絕（`UNSAFE_STATE_PERMISSIONS` / `UNSAFE_ENV_FILE`）。在原生 Windows (`win32`) 上，新建 `GATEWAY_DATA_DIR` 會以語言無關 SID（`*S-1-5-18`、`*S-1-5-32-544` 及當前使用者 SID）自動執行 `icacls /inheritance:r /grant:r` 收緊 NTFS ACL（操作者亦應以同樣 SID 規則保護 `.env` 與自訂目錄）；`scripts/internal-server.mjs` 與 `scripts/internal-service.mjs` 屬 POSIX/launchd 內部運維腳本，不在 Windows 原生範圍內。
 - **串流與終局交付規則：**
-  - 一般 `stream: true` 採用增量 SSE，在收到首段文字、工具呼叫或正常完成前延遲送出下游 `HTTP 200` 標頭。
+  - 一般 `stream: true` 採用增量 SSE。可用內容或正常完成會啟動 SSE 資料事件。Chat 可以先用只有註解的 keepalive 送出 HTTP `200` 標頭。
   - 首段文字設有 `2,048 bytes` 初始緩衝門檻：若上游在未達 `2,048 bytes` 且無工具呼叫前意外中斷，閘道可在內部丟棄殘片並重試一次（`short_output`）。
-  - 一旦已向下游交付可用內容（`>= 2,048 bytes` 文字或已驗證工具呼叫）後遇上游中斷，Chat 以 `finish_reason: "stop"` / `"tool_calls"` 搭配 `incomplete: true` 與 `[DONE]` 收尾；Responses 則收尾已交付項目並送出帶 `incomplete: true` 的 `response.completed`，讓客戶端保留內容而不陷入無限重送迴圈。
-  - 若指定上游故障在內部恢復耗盡後仍為**零輸出**，則回傳明確終局錯誤 `GENERATION_FAILED`（Chat `422` / Responses `400`，附帶 `client_action: "stop_turn"` 與 `X-Should-Retry: false`），詳見 [COMPLETION_CONTRACT.md](COMPLETION_CONTRACT.md) 與 [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness)。
+  - 合資格的非硬中斷（例如後續工具呼叫因 `INVALID_TOOL_JSON` 被拒），在已有 `>= 2,048` UTF-8 bytes 已驗證文字或已驗證工具呼叫的情況下，可以用 `incomplete: true` 完結下游交付。已交付內容後遇上閒置逾時或硬期限，則以 Chat SSE `error` 或 Responses `response.failed` 收尾，並帶有 `NATIVE_TURN_TIMEOUT` 和 `status: 504`。已驗證文字仍在緩衝區而標頭未送出的輸出閒置逾時，回 HTTP `504`。
+  - 閒置逾時及硬期限均扣起未收到目前快照 model completion 的同 ID 工具草稿。已交付的工具呼叫只派發一次。非串流有可交付內容時可回 `200 incomplete`，該回合仍屬中斷。
+  - 指定上游故障在內部恢復耗盡後，如無可交付內容且 SSE 標頭未送出，回傳終局錯誤 `GENERATION_FAILED`（Chat `422` / Responses `400`，附 `client_action: "stop_turn"` 及 `X-Should-Retry: false`）。各情境與實測依據見[完成合約表](COMPLETION_CONTRACT.md#5-what-the-caller-receives)及 [API 支援契約](API_SUPPORT.md#streaming-and-correctness)。

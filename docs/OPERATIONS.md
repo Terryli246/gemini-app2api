@@ -133,7 +133,7 @@ HTTP server bounds: at most `128` concurrent sockets, `64` headers, `30s` reques
 
 ### Client stream-idle timeouts and retry behavior
 
-Long reasoning turns on `gemini-argon` defer downstream SSE bytes until the first `2,048` bytes of text, first validated tool call, or turn completion arrives (the gateway never emits fake heartbeat tokens). Ensure your IDE, SDK, or reverse-proxy stream-idle timeout exceeds your configured gateway `timeoutMs` (default `180,000 ms`). For example, if using PI-Desktop with a 5-minute (`300,000 ms`) gateway timeout, quit any running instance and launch with a matching sidecar idle ceiling:
+Long reasoning turns on `gemini-argon` defer SSE generation events until the first `2,048` UTF-8 bytes of text, first validated tool call, or turn completion arrives. Chat can send HTTP `200` headers early with a comment-only keepalive. Ensure your IDE, SDK, or reverse-proxy stream-idle timeout exceeds your configured gateway `timeoutMs` (default `180,000 ms`). For example, if using PI-Desktop with a 5-minute (`300,000 ms`) gateway timeout, quit any running instance and launch with a matching sidecar idle ceiling:
 
 ```sh
 open -a PI-Desktop --env PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS=360000
@@ -185,7 +185,7 @@ gateway.example.test {
 }
 ```
 
-Disable response buffering on reverse proxies (for example `proxy_buffering off` in Nginx; the gateway also sends `X-Accel-Buffering: no`) and configure proxy upstream read timeouts above `timeoutMs` so incremental SSE streams are delivered smoothly. Qualified interruptions after usable output have been delivered close with `incomplete: true`; hard interruptions emit an explicit SSE failure. See [API_SUPPORT.md](API_SUPPORT.md#streaming-and-correctness) and [COMPLETION_CONTRACT.md](COMPLETION_CONTRACT.md).
+Disable response buffering on reverse proxies (for example `proxy_buffering off` in Nginx). The gateway also sends `X-Accel-Buffering: no`. Configure proxy upstream read timeouts above `timeoutMs` so incremental SSE streams are delivered smoothly. Eligible non-hard interruptions after verified output can close with `incomplete: true`. Idle timeout and hard deadline use explicit SSE failure once headers were sent, even after verified output was delivered. Before headers, an output idle timeout with verified text still held returns HTTP `504`. See the [completion decision table](COMPLETION_CONTRACT.md#5-what-the-caller-receives).
 
 ## Troubleshooting / 排錯
 

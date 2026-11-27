@@ -54,4 +54,4 @@ Offline protocol helpers distinguish transport completion from full native-mode 
 
 - Non-streaming JSON responses require verified resolved-mode metadata headers.
 - Incremental SSE streams can flush validated text before trailing native metadata arrives; missing trailing fields remain `null` rather than inferred, while mismatched values fail validation.
-- Qualified partial completions (`incomplete`, `error` or `incomplete_details`) are flagged explicitly so callers never mistake an interrupted stream for a complete answer. See [completion and failure semantics](COMPLETION_CONTRACT.md).
+- The acceptance decoder rejects interrupted generation marked by `incomplete`, `error` or `incomplete_details`, including a qualified SSE close. Idle timeouts and hard deadlines use the failure rules in the [completion decision table](COMPLETION_CONTRACT.md#5-what-the-caller-receives).
