@@ -473,13 +473,19 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     })(),
     cancel() {},
   });
-  const lateTrailResult = await fNonIncMid.app.provider.runTurn(
+  const lateTrailDeltas = [];
+  await assert.rejects(fNonIncMid.app.provider.runTurn(
     'acc-0',
     { model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }] },
-    () => {},
+    delta => lateTrailDeltas.push(delta),
     { incrementalOutput: false, timeoutMs: 500 },
-  );
-  assert.equal(lateTrailResult.content, 'Answer.\n');
+  ), error => {
+    assert.equal(error.code, 'INCOMPLETE_NATIVE_RESPONSE');
+    assert.equal(error.nativeEvidence.modelCompleted, false);
+    assert.equal(error.nativeEvidence.wireEnded, false);
+    return true;
+  });
+  assert.deepEqual(lateTrailDeltas, []);
 });
 
 test('preview() streams ordinary inline code without holding trailing line until flush while preserving strict monotonicity (#10)', () => {

@@ -895,9 +895,6 @@ export class NativeDirectProvider {
               note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
               try { turn?.cancel(); } catch {}
               readExit = 'suppressed_output';
-              ended = true;
-              httpStatus = httpStatus ?? 200;
-              grpc = grpc ?? 0;
               break;
             }
           }
@@ -914,9 +911,6 @@ export class NativeDirectProvider {
               note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
               try { turn?.cancel(); } catch {}
               readExit = 'suppressed_output';
-              ended = true;
-              httpStatus = httpStatus ?? 200;
-              grpc = grpc ?? 0;
               break;
             }
           }
@@ -974,12 +968,18 @@ export class NativeDirectProvider {
         if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
         throw liveToolError;
       }
+      // Suppression ends the read locally. Only a confirmed snapshot can finish
+      // successfully after that early stop.
+      if (readExit === 'suppressed_output' && modelComplete) {
+        ended = true;
+        httpStatus ??= 200;
+        grpc ??= 0;
+      }
       if (!ended) fail('INCOMPLETE_NATIVE_RESPONSE');
       // An ordinary RPC close is not model completion. Async UI placeholders
       // must be non-retryable or PI will repeatedly submit fresh generations.
       if (ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
-      // Suppression can end the read before the model confirms the current snapshot.
-      if (!modelComplete && readExit !== 'suppressed_output') fail('INCOMPLETE_NATIVE_RESPONSE');
+      if (!modelComplete) fail('INCOMPLETE_NATIVE_RESPONSE');
       if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
       if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
       if (!rawText.trim()) {

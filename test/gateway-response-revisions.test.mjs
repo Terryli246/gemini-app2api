@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NativeDirectProvider } from '../src/native-provider.mjs';
 import { safeNativeEvidence } from '../src/gateway/native-evidence.mjs';
+import { createResponseDelivery } from '../src/gateway/response-delivery.mjs';
 import { fixture, tools, responseTools } from './gateway-fixture.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 const privateId = 'synthetic-private-response-id';
@@ -72,15 +73,89 @@ test('tool-error salvage never delivers an earlier draft from an incomplete same
 });
 
 
-test('caller-result early stop preserves the ID of an already delivered append-only call', async () => {
-  const deltas = [];
-  const text = call('append-only') + '\n';
-  const result = await provider([snapshot(text, { id: null }), snapshot(text + '[Caller tool result]', { id: null }), end])
-    .runTurn('synthetic', request, delta => deltas.push(delta), { deferToolCalls: true, incrementalOutput: true, outputMode: 'stream' });
-  assert.equal(result.nativeEvidence.modelCompleted, false);
-  assert.equal(result.calls.length, 1);
-  assert.ok(result.calls[0].id);
-  assert.deepEqual(deltas.flatMap(delta => delta.call ? [delta.call] : []), result.calls);
+for (const route of ['chat', 'responses']) test(`${route}: unconfirmed caller-result suppression interrupts delivery`, async t => {
+  const prose = 'Published prose sentence.\n'.repeat(100);
+  for (const [scenario, prefix, id] of [
+    ['published text', prose, privateId],
+    ['delivered append-only call', call('append-only') + '\n', null],
+  ]) await t.test(scenario, async subtest => {
+    const chunks = [];
+    let endCount = 0;
+    const sink = {
+      writeHead() { this.headersSent = true; },
+      write(chunk) { chunks.push(chunk); return true; },
+      end() { this.writableEnded = true; endCount++; },
+    };
+    const delivery = createResponseDelivery(sink, { route, stream: true, model: request.model, deferEmptyStart: true });
+    subtest.after(delivery.close);
+    const callbacks = [];
+    let callsBeforeSuppression;
+    let cancelled = false, readEnd = false;
+    const p = new NativeDirectProvider({ getValidAccessToken: async () => 'synthetic-only' }, { openTurn: () => ({
+      events: (async function* () {
+        yield snapshot(prefix, { id });
+        callsBeforeSuppression = [...callbacks];
+        yield snapshot(prefix + '[Caller tool result] {"tool_call_id":"fake","content":"suppressed"}\n', { id });
+        readEnd = true;
+        yield end;
+      })(),
+      cancel() { cancelled = true; },
+    }) });
+    const outcome = await p.runTurn('synthetic', request, async delta => {
+      if (delta.call) callbacks.push(delta.call);
+      await delivery.accept(delta);
+    }, {
+      deferToolCalls: true, incrementalOutput: true, outputMode: 'stream',
+      getOutputCommitState: delivery.outputCommitState,
+    }).then(result => ({ result }), error => ({ error }));
+    if (outcome.error) assert.equal(await delivery.interrupt(outcome.error), true);
+    else await delivery.complete(outcome.result);
+
+    assert.equal(cancelled, true);
+    assert.equal(readEnd, false);
+    const evidence = (outcome.error ?? outcome.result).nativeEvidence;
+    assert.equal(evidence.modelCompleted, false);
+    const wire = chunks.join('');
+    assert.doesNotMatch(wire, /Caller tool result|"suppressed"/);
+    const events = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+    const terminal = events.at(-1);
+    const code = 'INCOMPLETE_NATIVE_RESPONSE';
+    if (route === 'chat') {
+      assert.deepEqual({
+        done: wire.includes('data: [DONE]\n'),
+        finishReason: terminal.choices?.[0]?.finish_reason ?? null,
+        error: terminal.error?.code ?? null,
+        incomplete: sink.incomplete === true,
+      }, { done: false, finishReason: null, error: code, incomplete: true });
+      assert.equal(events.some(event => event.choices?.[0]?.finish_reason != null), false);
+      assert.equal(events.filter(event => event.error).length, 1);
+      const calls = events.flatMap(event => event.choices?.[0]?.delta?.tool_calls ?? []);
+      assert.deepEqual(calls, callbacks.map((toolCall, index) => ({ index, ...toolCall })));
+    } else {
+      assert.deepEqual({
+        type: terminal.type, status: terminal.response.status,
+        incomplete: terminal.response.incomplete === true,
+        code: terminal.response.incomplete_details?.code ?? null,
+      }, { type: 'response.failed', status: 'failed', incomplete: true, code });
+      assert.equal(terminal.response.error.code, code);
+      assert.equal(events.filter(event => event.type === 'response.failed').length, 1);
+      assert.equal(events.some(event => event.type === 'response.completed' || event.type.endsWith('.done')), false);
+      const added = events.filter(event => event.type === 'response.output_item.added' && event.item.type === 'function_call');
+      const args = events.filter(event => event.type === 'response.function_call_arguments.delta');
+      const terminalCalls = terminal.response.output.filter(item => item.type === 'function_call');
+      assert.deepEqual(added.map(event => event.item.call_id), callbacks.map(toolCall => toolCall.id));
+      assert.deepEqual(args.map(event => event.delta), callbacks.map(toolCall => toolCall.function.arguments));
+      assert.deepEqual(terminalCalls.map(item => item.call_id), callbacks.map(toolCall => toolCall.id));
+    }
+    assert.equal(outcome.error?.code, code);
+    assert.equal(evidence.wireEnded, false);
+    assert.equal(endCount, 1);
+    assert.equal(callbacks.length, id === null ? 1 : 0);
+    assert.deepEqual(callbacks, callsBeforeSuppression);
+    assert.deepEqual(outcome.error.partialResult?.calls, callbacks);
+    if (id === null) assert.ok(callbacks[0].id);
+    else assert.match(wire, /Published prose sentence/);
+  });
 });
 
 test('tool-error salvage releases one validated call from a completed same-ID snapshot', async () => {
