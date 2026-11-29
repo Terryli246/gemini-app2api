@@ -2104,7 +2104,7 @@ test('pi-gemini-app defers tool calls and rebases same-id snapshot revisions wit
     assert.deepEqual(callsOf(brokenDraft.result), [{ path: 'a.ts', text: 'repaired' }]);
   }
 
-  // 4. Rebased snapshot ending with hallucinated [Caller tool result] still triggers early-stop and releases valid calls.
+  // 4. A completed rebased snapshot with a hallucinated [Caller tool result] still stops early and delivers its validated call.
   {
     const prose = 'Lorem ipsum dolor sit amet.\n'.repeat(120);
     let cancelled = false;
@@ -2114,7 +2114,7 @@ test('pi-gemini-app defers tool calls and rebases same-id snapshot revisions wit
       openTurn: () => ({
         events: (async function* () {
           yield { type: 'frame', bytes: buildNativeFrame(prose + editCall('a.ts', 'draft'), { complete: false }) };
-          yield { type: 'frame', bytes: buildNativeFrame(prose + editCall('a.ts', 'final') + '[Caller tool result] {"tool_call_id":"call_1"}\n', { complete: false }) };
+          yield { type: 'frame', bytes: buildNativeFrame(prose + editCall('a.ts', 'final') + '[Caller tool result] {"tool_call_id":"call_1"}\n', { complete: true }) };
           await new Promise(() => {});
         })(),
         cancel() { cancelled = true; },

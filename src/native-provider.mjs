@@ -465,9 +465,10 @@ export class NativeDirectProvider {
     // bodies. Hold calls and their following text for revisable snapshots.
     // Streams without a response ID accept only append-only updates and can
     // deliver validated calls immediately under the existing commit boundary.
-    const deferCalls = () => context.deferToolCalls === true && snapshotId !== null;
-    const visibleText = (items, content, splitter, final) => {
-      if (!deferCalls() || final) return content + splitter.preview();
+    const deferCalls = () => snapshotId !== null && (!incremental || context.deferToolCalls === true);
+    const canReleaseToolCalls = () => !deferCalls() || modelComplete;
+    const visibleText = (items, content, splitter, releaseHeld) => {
+      if (!deferCalls() || releaseHeld) return content + splitter.preview();
       let text = '';
       for (const item of items) {
         if (item.type === 'call') return text;
@@ -542,7 +543,8 @@ export class NativeDirectProvider {
     };
     const publish = async (items, { final = false } = {}) => {
       for (const item of items) { liveItems.push(item); if (item.type === 'content') liveContent += item.text; else liveCalls.push(item.call); }
-      const text = visibleText(liveItems, liveContent, liveSplitter, final);
+      const releaseHeld = final && canReleaseToolCalls();
+      const text = visibleText(liveItems, liveContent, liveSplitter, releaseHeld);
       if (!text.startsWith(publishedContent)) {
         const committed = committedOutput();
         if (snapshotId === null || committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
@@ -557,7 +559,7 @@ export class NativeDirectProvider {
         await deliver({ content, response: { ...identity, thinkingLevel: observedThinking } });
         publishedContent = text;
       }
-      while ((!deferCalls() || final) && publishedCalls < liveCalls.length) {
+      while ((!deferCalls() || releaseHeld) && publishedCalls < liveCalls.length) {
         if (body.parallel_tool_calls === false && publishedCalls >= 1) fail('PARALLEL_TOOL_CALLS_DISABLED');
         const call = liveCalls[publishedCalls];
         await deliver({ call, response: { ...identity, thinkingLevel: observedThinking } });
@@ -892,9 +894,8 @@ export class NativeDirectProvider {
             if (!liveToolError && liveSplitter.suppressed && (liveCalls.length > 0 || liveContent.trim().length > 0) && !downgrade && !outputShape.nativeRefusalPresent) {
               note('early_stop_post_tool_hallucination', { calls: liveCalls.length });
               try { turn?.cancel(); } catch {}
-              readExit = liveCalls.length > 0 ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+              readExit = 'suppressed_output';
               ended = true;
-              modelComplete = true;
               httpStatus = httpStatus ?? 200;
               grpc = grpc ?? 0;
               break;
@@ -912,9 +913,8 @@ export class NativeDirectProvider {
             if (snap.suppressed) {
               note('early_stop_post_tool_hallucination', { calls: snap.calls?.length ?? 0 });
               try { turn?.cancel(); } catch {}
-              readExit = snap.hasCalls ? 'suppressed_after_valid_call' : 'suppressed_after_valid_text';
+              readExit = 'suppressed_output';
               ended = true;
-              modelComplete = true;
               httpStatus = httpStatus ?? 200;
               grpc = grpc ?? 0;
               break;
@@ -978,7 +978,8 @@ export class NativeDirectProvider {
       // An ordinary RPC close is not model completion. Async UI placeholders
       // must be non-retryable or PI will repeatedly submit fresh generations.
       if (ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText)) fail('NATIVE_ASYNC_RESPONSE_UNSUPPORTED', 422);
-      if (!modelComplete) fail('INCOMPLETE_NATIVE_RESPONSE');
+      // Suppression can end the read before the model confirms the current snapshot.
+      if (!modelComplete && readExit !== 'suppressed_output') fail('INCOMPLETE_NATIVE_RESPONSE');
       if (!modeMatches(observedMode)) fail('MISSING_NATIVE_MODE_EVIDENCE');
       if (!attributionVerified()) fail('MODEL_DOWNGRADE_REJECTED');
       if (!rawText.trim()) {
@@ -999,6 +1000,7 @@ export class NativeDirectProvider {
       }
       else { const splitter = createToolCallSplitter({ policy }); items = [...splitter.push(rawText), ...splitter.flush()]; }
       const calls = items.filter(item => item.type === 'call').map(item => item.call);
+      if (calls.length && !canReleaseToolCalls()) fail('INCOMPLETE_NATIVE_RESPONSE');
       let content = items.filter(item => item.type === 'content').map(item => item.text).join('');
       if (!outputShape.nativeStructuredOutputPresent) {
         outputFailureReason = softErrorReason(content, body, calls.length);
@@ -1033,26 +1035,17 @@ export class NativeDirectProvider {
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
-      const revisableToolDraft = deferCalls() && !modelComplete;
+      const revisableToolDraft = !canReleaseToolCalls();
       const canFlush = !(revisableToolDraft && error?.postToolIdleStall === true) && !isHeldOutputTimeout(timeoutSource) &&
         (context.outputMode !== 'stream' || !isHardStreamInterruption(error));
       // A buffered timeout may flush independent text while same-ID calls still await completion.
-      const releaseHeld = canFlush && snapshotAccepted && !revisableToolDraft &&
-        (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
+      const releaseHeld = canFlush && snapshotAccepted && !revisableToolDraft;
       if (canFlush && incremental && !liveToolError && modeVerified && !sinkFailed) {
         try { await publish(liveSplitter.flush({ interrupted: true }), { final: releaseHeld }); }
-        catch (flushError) {
-          if (sinkFailed) error = flushError;
-          else if (releaseHeld && deferCalls()) {
-            try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
-          }
-          /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
-        }
+        catch (flushError) { if (sinkFailed) error = flushError; }
       }
-      // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
-      // earlier validated calls from the same accepted snapshot eligible for salvage.
-      if (canFlush && deferCalls() && modeVerified && !sinkFailed && snapshotAccepted && publishedCalls < liveCalls.length &&
-          (TOOL_ERRORS.has(error?.code) || releaseHeld)) {
+      // Salvage earlier validated calls only once the accepted snapshot is complete.
+      if (releaseHeld && deferCalls() && modeVerified && !sinkFailed && publishedCalls < liveCalls.length) {
         try { await publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
       }
       if (incremental && error?.postToolIdleStall && publishedCalls === 0) delete error.postToolIdleStall;

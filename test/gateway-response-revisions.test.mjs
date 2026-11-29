@@ -34,6 +34,71 @@ test('same-response full text revisions use only the final validated caller tool
   assert.doesNotMatch(JSON.stringify(result), /old draft|synthetic-private-response-id|Draft no longer/);
 });
 
+test('caller-result early stop never delivers a tool draft from an incomplete same-ID snapshot', async t => {
+  for (const outputMode of ['stream', 'buffered', 'non-incremental']) {
+    await t.test(outputMode, async () => {
+      const deltas = [];
+      const draft = call('provisional early-stop call') + '\n';
+      // The complete marker has no trailing newline. The current snapshot still has complete=false.
+      const markedDraft = draft + '[Caller tool result]';
+      const context = outputMode === 'non-incremental' ? {} : { deferToolCalls: true, incrementalOutput: true, outputMode };
+      const outcome = await provider([snapshot(draft), snapshot(markedDraft), snapshot('Retracted.', { complete: true }), end])
+        .runTurn('synthetic', request, delta => deltas.push(delta), context).catch(error => ({ error }));
+      assert.equal((outcome.calls ?? outcome.error?.partialResult?.calls ?? []).length, 0);
+      assert.equal(deltas.filter(delta => delta.call).length, 0);
+      assert.equal(outcome.error?.code, 'INCOMPLETE_NATIVE_RESPONSE');
+      assert.equal(outcome.error?.nativeEvidence.modelCompleted, false);
+    });
+  }
+});
+
+test('tool-error salvage never delivers an earlier draft from an incomplete same-ID snapshot', async t => {
+  for (const outputMode of ['stream', 'buffered']) {
+    await t.test(outputMode, async () => {
+      const deltas = [];
+      const draft = call('provisional salvage call') + '\n';
+      const malformedTail = '```tool_call\nnot json\n```\n[Caller tool result]';
+      await assert.rejects(provider([snapshot(draft), snapshot(draft + malformedTail), end]).runTurn(
+        'synthetic', request, delta => deltas.push(delta), { deferToolCalls: true, incrementalOutput: true, outputMode },
+      ), error => {
+        assert.equal(error.code, 'INVALID_TOOL_JSON');
+        assert.equal(error.nativeEvidence.modelCompleted, false);
+        assert.deepEqual(error.partialResult?.calls ?? [], []);
+        return true;
+      });
+      assert.equal(deltas.filter(delta => delta.call).length, 0);
+    });
+  }
+});
+
+
+test('caller-result early stop preserves the ID of an already delivered append-only call', async () => {
+  const deltas = [];
+  const text = call('append-only') + '\n';
+  const result = await provider([snapshot(text, { id: null }), snapshot(text + '[Caller tool result]', { id: null }), end])
+    .runTurn('synthetic', request, delta => deltas.push(delta), { deferToolCalls: true, incrementalOutput: true, outputMode: 'stream' });
+  assert.equal(result.nativeEvidence.modelCompleted, false);
+  assert.equal(result.calls.length, 1);
+  assert.ok(result.calls[0].id);
+  assert.deepEqual(deltas.flatMap(delta => delta.call ? [delta.call] : []), result.calls);
+});
+
+test('tool-error salvage releases one validated call from a completed same-ID snapshot', async () => {
+  const deltas = [];
+  const text = call('confirmed') + '\n';
+  const malformedTail = '```tool_call\nnot json\n```\n';
+  await assert.rejects(provider([snapshot(text), snapshot(text + malformedTail, { complete: true }), end])
+    .runTurn('synthetic', request, delta => deltas.push(delta), { deferToolCalls: true, incrementalOutput: true, outputMode: 'stream' }), error => {
+    assert.equal(error.code, 'INVALID_TOOL_JSON');
+    assert.equal(error.nativeEvidence.modelCompleted, true);
+    const delivered = deltas.flatMap(delta => delta.call ? [delta.call] : []);
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].function.arguments, '{"key":"confirmed"}');
+    assert.deepEqual(error.partialResult?.calls, delivered);
+    return true;
+  });
+});
+
 test('bad draft JSON is discarded rather than parsed or sent for another generation', async () => {
   let opened = 0; const events = [snapshot('```tool_call\nnot json yet\n```'), snapshot(call('sample'), { complete: true }), end];
   const p = new NativeDirectProvider({ getValidAccessToken: async () => 'synthetic-only' }, { openTurn: () => { opened++; return turn(events); } });

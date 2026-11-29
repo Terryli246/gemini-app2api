@@ -511,7 +511,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
   assert.doesNotMatch(kaWire, /INVALID_TOOL_JSON/);
   assert.equal(kaAttempts, 2);
 
-  // 2. Four parallel calls + hallucinated [Caller tool result] cancels upstream immediately and delivers all 4 cleanly.
+  // 2. A completed four-call snapshot with a hallucinated [Caller tool result] cancels upstream immediately and delivers all 4 cleanly.
   const fHalluc = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(fHalluc.close);
   const fourCalls = [
@@ -523,7 +523,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
   let cancelledEarly = false;
   fHalluc.app.provider.openTurn = () => ({
     events: (async function* () {
-      yield { type: 'frame', bytes: makeNativeFrame(fourCalls + '[Caller tool result] {"tool_call_id":"fake","content":"LEAKED"}', { complete: false }) };
+      yield { type: 'frame', bytes: makeNativeFrame(fourCalls + '[Caller tool result] {"tool_call_id":"fake","content":"LEAKED"}', { complete: true }) };
       await new Promise(() => {}); // would hang forever if early-stop did not fire
     })(),
     cancel() { cancelledEarly = true; },
